@@ -222,6 +222,21 @@ pub fn is_zip_ext(name: &str) -> bool {
     ext.eq_ignore_ascii_case("zip")
 }
 
+pub fn is_text_ext(name: &str) -> bool {
+    const TEXT_EXTS: &[&str] = &[
+        "txt", "md", "markdown", "nfo", "diz", "log", "ini", "cfg", "conf", "toml", "json",
+        "yaml", "yml", "xml", "csv", "tsv", "rs", "c", "h", "cpp", "hpp", "cc", "py", "js", "ts",
+        "jsx", "tsx", "html", "htm", "css", "sql", "sh", "rc", "env", "inf", "reg", "asm", "s",
+        "gitignore", "gitattributes",
+    ];
+    let ext = file_ext(name);
+    if !ext.is_empty() {
+        return TEXT_EXTS.iter().any(|&e| ext.eq_ignore_ascii_case(e));
+    }
+    const TEXT_NAMES: &[&str] = &["readme", "license", "changelog", "makefile", "dockerfile"];
+    TEXT_NAMES.iter().any(|&n| name.eq_ignore_ascii_case(n))
+}
+
 /// Truncate or pad string to exact display column count (UTF-8 char count).
 pub fn truncate_left_ellipsis(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
@@ -275,6 +290,10 @@ mod tests {
         assert_eq!(format_size_col(0, true), "<DIR>");
         assert_eq!(format_size_col(512, false), "512");
         assert_eq!(format_size_col(20480, false), "20K");
+        assert!(is_text_ext("README.md"));
+        assert!(is_text_ext("info.nfo"));
+        assert!(is_text_ext("notes.txt"));
+        assert!(!is_text_ext("rcommander.exe"));
     }
 }
 

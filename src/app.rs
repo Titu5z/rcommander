@@ -2311,6 +2311,8 @@ impl App {
             }
         } else if img::is_image_ext(&item.name) {
             self.action_view();
+        } else if util::is_text_ext(&item.name) {
+            self.action_edit(false);
         } else {
             fs::shell_open(&full, &pane.path);
         }
