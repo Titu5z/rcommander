@@ -2,9 +2,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::config::{self, AppConfig};
-use crate::fs::{self, DriveInfo, FileItem, SortField, WinFile};
+use crate::fs::{self, DriveInfo, FileItem, SearchHit, SortField, WinFile};
+use crate::img::{self, ImageData};
 use crate::lang::{Lang, Strings};
-use crate::theme::{StyleId, ThemeId};
+use crate::theme::{Rgb, StyleId, ThemeId};
 use crate::tui::{Event, Screen};
 use crate::util;
 use crate::win::*;
@@ -186,9 +187,11 @@ impl Pane {
 
 #[derive(Clone, Copy)]
 enum MenuAction {
+    SearchFiles,
     RenameAttr,
     View,
     Edit,
+    NewFile,
     Copy,
     Move,
     MkDir,
@@ -211,13 +214,16 @@ enum MenuAction {
     DriveLeft,
     DriveRight,
     ShowHelp,
+    ShowFetch,
     ShowAbout,
 }
 
-const ACTIONS_FILES: [MenuAction; 9] = [
+const ACTIONS_FILES: [MenuAction; 11] = [
+    MenuAction::SearchFiles,
     MenuAction::RenameAttr,
     MenuAction::View,
     MenuAction::Edit,
+    MenuAction::NewFile,
     MenuAction::Copy,
     MenuAction::Move,
     MenuAction::MkDir,
@@ -250,7 +256,11 @@ const ACTIONS_SETTINGS: [MenuAction; 8] = [
     MenuAction::DriveLeft,
     MenuAction::DriveRight,
 ];
-const ACTIONS_HELP: [MenuAction; 2] = [MenuAction::ShowHelp, MenuAction::ShowAbout];
+const ACTIONS_HELP: [MenuAction; 3] = [
+    MenuAction::ShowHelp,
+    MenuAction::ShowFetch,
+    MenuAction::ShowAbout,
+];
 
 fn menu_header_spans(tr: &Strings) -> [(i16, i16); 5] {
     let mut out = [(0i16, 0i16); 5];
@@ -263,7 +273,10 @@ fn menu_header_spans(tr: &Strings) -> [(i16, i16); 5] {
     out
 }
 
-fn menu_entries(tr: &'static Strings, menu_idx: usize) -> (&'static [&'static str], &'static [MenuAction]) {
+fn menu_entries(
+    tr: &'static Strings,
+    menu_idx: usize,
+) -> (&'static [&'static str], &'static [MenuAction]) {
     match menu_idx {
         0 => (&tr.m_files, &ACTIONS_FILES),
         1 => (&tr.m_mark, &ACTIONS_MARK),
@@ -280,6 +293,7 @@ enum Modal {
         sub_idx: usize,
     },
     About,
+    Fetch(FetchInfo),
     Help,
     Drives {
         pane_idx: usize,
@@ -303,6 +317,7 @@ enum Modal {
         archive: bool,
         focus: usize,
     },
+    Search(SearchState),
     Confirm {
         kind: ConfirmKind,
         title: String,
@@ -310,6 +325,8 @@ enum Modal {
         danger: bool,
     },
     Viewer(ViewerState),
+    ImageViewer(ImageViewerState),
+    Editor(EditorState),
 }
 
 #[derive(Clone, Copy)]
@@ -317,6 +334,7 @@ enum InputKind {
     Copy,
     Move,
     MkDir,
+    NewFile,
     ExtractZip,
     SelectPattern(bool),
 }
@@ -326,6 +344,177 @@ enum ConfirmKind {
     Delete,
     OverwriteCopy { dst_root: String, from_zip: bool },
     OverwriteMove { dst_root: String },
+}
+
+struct FetchInfo {
+    os: String,
+    host: String,
+    user: String,
+    uptime: String,
+    cpu: String,
+    mem: String,
+}
+
+impl FetchInfo {
+    fn collect() -> Self {
+        let mut osv = OSVERSIONINFOW::default();
+        osv.dwOSVersionInfoSize = core::mem::size_of::<OSVERSIONINFOW>() as DWORD;
+        unsafe {
+            RtlGetVersion(&mut osv);
+        }
+        let mut os = String::from(if osv.dwMajorVersion >= 10 && osv.dwBuildNumber >= 22000 {
+            "Windows 11"
+        } else if osv.dwMajorVersion >= 10 {
+            "Windows 10"
+        } else {
+            "Windows"
+        });
+        os.push_str(" (Build ");
+        os.push_str(&util::fmt_u64(osv.dwBuildNumber as u64));
+        os.push(')');
+
+        let host = computer_name();
+        let user = get_env("USERNAME").unwrap_or_else(|| String::from("user"));
+
+        let ticks = unsafe { GetTickCount64() } / 1000;
+        let days = ticks / 86400;
+        let hours = (ticks % 86400) / 3600;
+        let mins = (ticks % 3600) / 60;
+        let mut uptime = String::new();
+        if days > 0 {
+            uptime.push_str(&util::fmt_u64(days));
+            uptime.push_str("d ");
+        }
+        uptime.push_str(&util::fmt_u64(hours));
+        uptime.push_str("h ");
+        uptime.push_str(&util::fmt_u64(mins));
+        uptime.push('m');
+
+        let mut si = SYSTEM_INFO::default();
+        unsafe {
+            GetSystemInfo(&mut si);
+        }
+        let mut cpu = cpu_brand_string();
+        cpu.push_str(" (");
+        cpu.push_str(&util::fmt_u64(si.dwNumberOfProcessors as u64));
+        cpu.push_str("c)");
+
+        let mut ms = MEMORYSTATUSEX::default();
+        ms.dwLength = core::mem::size_of::<MEMORYSTATUSEX>() as DWORD;
+        let mem = if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
+            let total_mb = ms.ullTotalPhys / (1024 * 1024);
+            let used_mb = (ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys)) / (1024 * 1024);
+            let mut m = util::fmt_u64(used_mb);
+            m.push_str(" MB / ");
+            m.push_str(&util::fmt_u64(total_mb));
+            m.push_str(" MB (");
+            m.push_str(&util::fmt_u64(ms.dwMemoryLoad as u64));
+            m.push_str("%)");
+            m
+        } else {
+            String::from("N/A")
+        };
+
+        Self {
+            os,
+            host,
+            user,
+            uptime,
+            cpu,
+            mem,
+        }
+    }
+}
+
+struct SearchState {
+    root: String,
+    name_query: String,
+    name_cursor: usize,
+    text_query: String,
+    text_cursor: usize,
+    focus: usize, // 0 = name, 1 = text, 2 = results list
+    hits: Vec<SearchHit>,
+    cursor: usize,
+    scroll: usize,
+    searched: bool,
+}
+
+struct ImageViewerState {
+    title: String,
+    raw_bytes: Vec<u8>,
+    img: ImageData,
+    zoom_pct: u32, // 0 = fit-to-screen, else 25..400
+    pan_x: i32,
+    pan_y: i32,
+}
+
+struct EditorState {
+    path: String,
+    lines: Vec<String>,
+    crlf: bool,
+    cur_line: usize,
+    cur_col: usize,
+    scroll_line: usize,
+    scroll_col: usize,
+    dirty: bool,
+    save_prompt: bool,
+    searching: bool,
+    search_input: String,
+    search_query: String,
+}
+
+impl EditorState {
+    fn from_bytes(path: String, bytes: &[u8]) -> Self {
+        let crlf = bytes.windows(2).any(|w| w == b"\r\n");
+        let text = String::from_utf8_lossy(bytes);
+        let mut lines: Vec<String> = Vec::new();
+        for l in text.split('\n') {
+            let clean = l.strip_suffix('\r').unwrap_or(l);
+            lines.push(String::from(clean));
+        }
+        if lines.is_empty() {
+            lines.push(String::new());
+        }
+        Self {
+            path,
+            lines,
+            crlf,
+            cur_line: 0,
+            cur_col: 0,
+            scroll_line: 0,
+            scroll_col: 0,
+            dirty: false,
+            save_prompt: false,
+            searching: false,
+            search_input: String::new(),
+            search_query: String::new(),
+        }
+    }
+
+    fn to_bytes(&self) -> Vec<u8> {
+        let sep = if self.crlf { "\r\n" } else { "\n" };
+        let mut out = Vec::new();
+        for (i, line) in self.lines.iter().enumerate() {
+            if i > 0 {
+                out.extend_from_slice(sep.as_bytes());
+            }
+            out.extend_from_slice(line.as_bytes());
+        }
+        out
+    }
+
+    fn ensure_visible(&mut self, rows: usize, cols: usize) {
+        if self.cur_line < self.scroll_line {
+            self.scroll_line = self.cur_line;
+        } else if rows > 0 && self.cur_line >= self.scroll_line + rows {
+            self.scroll_line = self.cur_line - rows + 1;
+        }
+        if self.cur_col < self.scroll_col {
+            self.scroll_col = self.cur_col;
+        } else if cols > 0 && self.cur_col >= self.scroll_col + cols {
+            self.scroll_col = self.cur_col - cols + 1;
+        }
+    }
 }
 
 struct ViewerState {
@@ -451,10 +640,25 @@ impl App {
     }
 
     pub fn run(&mut self) {
+        let mut need_draw = true;
+        let mut last_sec = 255u16;
         while self.running {
-            self.draw();
+            if need_draw {
+                self.draw();
+                last_sec = local_time_now().wSecond;
+                need_draw = false;
+            }
             match self.screen.read_event() {
-                Some(ev) => self.handle_event(ev),
+                Some(Event::Tick) => {
+                    let now_sec = local_time_now().wSecond;
+                    if now_sec != last_sec {
+                        need_draw = true;
+                    }
+                }
+                Some(ev) => {
+                    self.handle_event(ev);
+                    need_draw = true;
+                }
                 None => break,
             }
         }
@@ -550,16 +754,53 @@ impl App {
             self.screen
                 .draw_text(spans[i].0, 0, spans[i].1, tr.menu_labels[i], st);
         }
-        let mut badge = String::from(" [");
-        badge.push_str(self.screen.theme.name());
-        badge.push('|');
-        badge.push_str(self.lang.code());
-        badge.push_str("] ");
-        let bw = badge.chars().count() as i16;
+
+        // Right-aligned live date/clock + theme/lang badge
+        let st = local_time_now();
+        let mut right_str = String::with_capacity(34);
+        if w >= 86 {
+            right_str.push_str(&util::fmt_date_hm(
+                st.wYear,
+                st.wMonth as u8,
+                st.wDay as u8,
+                st.wHour as u8,
+                st.wMinute as u8,
+            ));
+            right_str.push(':');
+            push_2d(&mut right_str, st.wSecond as u8);
+            right_str.push_str("  ");
+        } else if w >= 66 {
+            push_2d(&mut right_str, st.wHour as u8);
+            right_str.push(':');
+            push_2d(&mut right_str, st.wMinute as u8);
+            right_str.push(' ');
+        }
+        let clock_len = right_str.chars().count() as i16;
+        right_str.push('[');
+        right_str.push_str(self.screen.theme.name());
+        right_str.push('|');
+        right_str.push_str(self.lang.code());
+        right_str.push_str("] ");
+        let total_w = right_str.chars().count() as i16;
         let menu_end = spans[4].0 + spans[4].1;
-        if w > menu_end + bw + 1 {
-            self.screen
-                .draw_text(w - bw - 1, 0, bw, &badge, StyleId::MenuHotkey);
+        if w > menu_end + total_w + 1 {
+            let rx = w - total_w;
+            if clock_len > 0 {
+                self.screen.draw_text(
+                    rx,
+                    0,
+                    clock_len,
+                    &right_str[..clock_len as usize],
+                    StyleId::MenuBar,
+                );
+            }
+            self.screen.draw_text(
+                rx + clock_len,
+                0,
+                total_w - clock_len,
+                &right_str[clock_len as usize..],
+                StyleId::MenuHotkey,
+            );
         }
     }
 
@@ -798,8 +1039,7 @@ impl App {
                     let mut row = String::with_capacity(26);
                     if let MenuAction::SetTheme(tid) = act {
                         row.push(if tid == self.screen.theme { '*' } else { ' ' });
-                        let take = lbl.chars().count().min(23);
-                        for ch in lbl.chars().take(take) {
+                        for ch in lbl.chars().take(23) {
                             row.push(ch);
                         }
                     } else {
@@ -811,24 +1051,21 @@ impl App {
                 }
             }
             Modal::About => {
-                let mw = 48i16.min(w - 2);
+                let mw = 50i16.min(w - 2);
                 let mh = 11i16.min(h - 2);
                 let mx = (w - mw) / 2;
                 let my = (h - mh) / 2;
                 self.screen.fill_rect(mx, my, mw, mh, ' ', StyleId::DialogBg);
                 self.screen.draw_box(mx, my, mw, mh, true, StyleId::DialogBg);
                 self.screen.draw_shadow(mx, my, mw, mh);
-                self.screen.draw_text(
-                    mx + 2,
-                    my,
-                    mw - 4,
-                    " Rcommander ",
-                    StyleId::DialogTitle,
-                );
-                // Retro 2-bit dual-pane mini badge on left
-                self.screen.draw_text(mx + 3, my + 2, 7, "╔══╦══╗", StyleId::DialogTitle);
-                self.screen.draw_text(mx + 3, my + 3, 7, "║▒▒║░░║", StyleId::DialogTitle);
-                self.screen.draw_text(mx + 3, my + 4, 7, "╚══╩══╝", StyleId::DialogTitle);
+                self.screen
+                    .draw_text(mx + 2, my, mw - 4, " Rcommander ", StyleId::DialogTitle);
+                self.screen
+                    .draw_text(mx + 3, my + 2, 7, "╔══╦══╗", StyleId::DialogTitle);
+                self.screen
+                    .draw_text(mx + 3, my + 3, 7, "║▒▒║░░║", StyleId::DialogTitle);
+                self.screen
+                    .draw_text(mx + 3, my + 4, 7, "╚══╩══╝", StyleId::DialogTitle);
 
                 self.screen
                     .draw_text(mx + 12, my + 2, mw - 14, tr.about_subtitle, StyleId::DialogBg);
@@ -841,8 +1078,103 @@ impl App {
                 self.screen
                     .draw_text(mx + 3, my + 8, mw - 6, tr.about_hint, StyleId::DialogBg);
             }
+            Modal::Fetch(info) => {
+                let mw = 68i16.min(w - 2);
+                let mh = 16i16.min(h - 2);
+                let mx = (w - mw) / 2;
+                let my = (h - mh) / 2;
+                self.screen.fill_rect(mx, my, mw, mh, ' ', StyleId::DialogBg);
+                self.screen.draw_box(mx, my, mw, mh, true, StyleId::DialogBg);
+                self.screen.draw_shadow(mx, my, mw, mh);
+                self.screen
+                    .draw_text(mx + 2, my, mw - 4, tr.title_fetch, StyleId::DialogTitle);
+
+                // Classic 4-pane Windows logo in retro block art
+                let logo = [
+                    " ██████  ██████ ",
+                    " ██████  ██████ ",
+                    " ██████  ██████ ",
+                    "                ",
+                    " ██████  ██████ ",
+                    " ██████  ██████ ",
+                    " ██████  ██████ ",
+                ];
+                let pal = self.screen.theme.palette();
+                let (fg1, _) = pal.colors(StyleId::PanelZip);
+                let (fg2, _) = pal.colors(StyleId::PanelExe);
+                let (fg3, _) = pal.colors(StyleId::PanelSelected);
+                let (fg4, _) = pal.colors(StyleId::BorderActive);
+                let (_, bg) = pal.colors(StyleId::DialogBg);
+                for (r, row) in logo.iter().enumerate() {
+                    let ly = my + 3 + r as i16;
+                    for (c, ch) in row.chars().enumerate() {
+                        let fg = match (r < 3, c < 8) {
+                            (true, true) => fg4,
+                            (true, false) => fg2,
+                            (false, true) => fg1,
+                            (false, false) => fg3,
+                        };
+                        self.screen.set_rgb_cell(mx + 2 + c as i16, ly, ch, fg, bg);
+                    }
+                }
+
+                let ix = mx + 21;
+                let iw = (mw - 23).max(10);
+                let mut uh = info.user.clone();
+                uh.push('@');
+                uh.push_str(&info.host);
+                self.screen.draw_text(ix, my + 2, iw, &uh, StyleId::DialogTitle);
+
+                let mut term_s = util::fmt_u64(w as u64);
+                term_s.push('x');
+                term_s.push_str(&util::fmt_u64(h as u64));
+
+                let mut rc_s = String::from("Rcommander v");
+                rc_s.push_str(env!("CARGO_PKG_VERSION"));
+                rc_s.push_str(" (Titusz) [");
+                rc_s.push_str(self.screen.theme.name());
+                rc_s.push('/');
+                rc_s.push_str(self.lang.code());
+                rc_s.push(']');
+
+                let specs = [
+                    ("OS:       ", info.os.as_str()),
+                    ("Uptime:   ", info.uptime.as_str()),
+                    ("CPU:      ", info.cpu.as_str()),
+                    ("Memory:   ", info.mem.as_str()),
+                    ("Terminal: ", term_s.as_str()),
+                    ("Shell:    ", rc_s.as_str()),
+                ];
+                for (i, &(k, v)) in specs.iter().enumerate() {
+                    let mut line = String::from(k);
+                    line.push_str(v);
+                    self.screen
+                        .draw_text(ix, my + 4 + i as i16, iw, &line, StyleId::DialogBg);
+                }
+
+                // Color swatch bar
+                let swatches = [
+                    Rgb(46, 52, 64),
+                    Rgb(191, 97, 106),
+                    Rgb(163, 190, 140),
+                    Rgb(235, 203, 139),
+                    Rgb(129, 161, 193),
+                    Rgb(180, 142, 173),
+                    Rgb(136, 192, 208),
+                    Rgb(236, 239, 244),
+                ];
+                for (si, &sc) in swatches.iter().enumerate() {
+                    for dx in 0..3 {
+                        self.screen
+                            .set_rgb_cell(ix + (si as i16) * 3 + dx, my + 11, '█', sc, bg);
+                    }
+                }
+
+                self.screen
+                    .draw_text(mx + 2, my + mh - 2, mw - 4, tr.fetch_hint, StyleId::DialogBg);
+            }
             Modal::Help => {
-                let mw = 66i16.min(w - 2);
+                let mw = 68i16.min(w - 2);
                 let mh = 20i16.min(h - 2);
                 let mx = (w - mw) / 2;
                 let my = (h - mh) / 2;
@@ -1019,6 +1351,72 @@ impl App {
                     StyleId::DialogBg,
                 );
             }
+            Modal::Search(ss) => {
+                let mw = 74i16.min(w - 2);
+                let mh = 20i16.min(h - 2);
+                let mx = (w - mw) / 2;
+                let my = (h - mh) / 2;
+                self.screen.fill_rect(mx, my, mw, mh, ' ', StyleId::DialogBg);
+                self.screen.draw_box(mx, my, mw, mh, true, StyleId::DialogBg);
+                self.screen.draw_shadow(mx, my, mw, mh);
+                self.screen
+                    .draw_text(mx + 2, my, mw - 4, tr.title_search, StyleId::DialogTitle);
+
+                let box_w = (mw - 16).max(10) as usize;
+                self.screen
+                    .draw_text(mx + 2, my + 2, 11, tr.search_lbl_name, StyleId::DialogBg);
+                draw_input_box(
+                    &mut self.screen,
+                    mx + 13,
+                    my + 2,
+                    box_w,
+                    &ss.name_query,
+                    ss.name_cursor,
+                    ss.focus == 0,
+                );
+
+                self.screen
+                    .draw_text(mx + 2, my + 3, 11, tr.search_lbl_text, StyleId::DialogBg);
+                draw_input_box(
+                    &mut self.screen,
+                    mx + 13,
+                    my + 3,
+                    box_w,
+                    &ss.text_query,
+                    ss.text_cursor,
+                    ss.focus == 1,
+                );
+
+                let mut res_hdr = String::from(tr.search_found);
+                if ss.searched {
+                    res_hdr.push_str(&util::fmt_u64(ss.hits.len() as u64));
+                } else {
+                    res_hdr.push_str(&ss.root);
+                }
+                self.screen
+                    .draw_text(mx + 2, my + 5, mw - 4, &res_hdr, StyleId::DialogTitle);
+
+                let list_h = (mh - 8).max(1) as usize;
+                for r in 0..list_h {
+                    let idx = ss.scroll + r;
+                    if idx >= ss.hits.len() {
+                        break;
+                    }
+                    let hit = &ss.hits[idx];
+                    let full = util::join_path(&hit.dir, &hit.name);
+                    let st = if ss.focus == 2 && idx == ss.cursor {
+                        StyleId::CursorActive
+                    } else {
+                        StyleId::DialogBg
+                    };
+                    let trunc = util::truncate_left_ellipsis(&full, (mw - 4) as usize);
+                    self.screen
+                        .draw_text_padded(mx + 2, my + 6 + r as i16, mw - 4, &trunc, st);
+                }
+
+                self.screen
+                    .draw_text(mx + 2, my + mh - 2, mw - 4, tr.search_hint, StyleId::DialogBg);
+            }
             Modal::Confirm {
                 title,
                 message,
@@ -1098,11 +1496,166 @@ impl App {
                         .draw_text_padded(0, h - 1, w, &fb, StyleId::ViewerBar);
                 }
             }
+            Modal::ImageViewer(iv) => {
+                self.screen.fill_rect(0, 0, w, h, ' ', StyleId::ViewerText);
+                let mut hdr = String::from(tr.img_prefix);
+                hdr.push_str(&iv.title);
+                hdr.push_str("  [");
+                hdr.push_str(&util::fmt_u64(iv.img.width as u64));
+                hdr.push('x');
+                hdr.push_str(&util::fmt_u64(iv.img.height as u64));
+                hdr.push(' ');
+                hdr.push_str(iv.img.format);
+                hdr.push_str(" | ");
+                if iv.zoom_pct == 0 {
+                    hdr.push_str("FIT");
+                } else {
+                    hdr.push_str(&util::fmt_u64(iv.zoom_pct as u64));
+                    hdr.push('%');
+                }
+                hdr.push(']');
+                self.screen
+                    .draw_text_padded(0, 0, w, &hdr, StyleId::ViewerBar);
+
+                let view_w = w.max(1) as u32;
+                let view_rows = (h - 2).max(1) as u32;
+                let view_px_h = view_rows * 2;
+                let bg = self.screen.theme.palette().bg_panel;
+
+                let (disp_w, disp_h) = if iv.zoom_pct == 0 {
+                    // Fit inside (view_w x view_px_h) preserving aspect ratio
+                    let sw = (iv.img.width * view_px_h) <= (view_w * iv.img.height);
+                    if sw {
+                        let dw = ((iv.img.width * view_px_h) / iv.img.height.max(1)).max(1);
+                        (dw, view_px_h)
+                    } else {
+                        let dh = ((iv.img.height * view_w) / iv.img.width.max(1)).max(1);
+                        (view_w, dh)
+                    }
+                } else {
+                    (
+                        ((iv.img.width * iv.zoom_pct) / 100).max(1),
+                        ((iv.img.height * iv.zoom_pct) / 100).max(1),
+                    )
+                };
+
+                let off_x = ((view_w as i32 - disp_w as i32) / 2) - iv.pan_x;
+                let off_y = ((view_px_h as i32 - disp_h as i32) / 2) - iv.pan_y;
+
+                for row in 0..view_rows {
+                    let sy_top = (row * 2) as i32;
+                    let sy_bot = sy_top + 1;
+                    for col in 0..view_w {
+                        let sx = col as i32;
+                        let ix = sx - off_x;
+                        let iy_top = sy_top - off_y;
+                        let iy_bot = sy_bot - off_y;
+
+                        let c_top = if ix >= 0
+                            && iy_top >= 0
+                            && (ix as u32) < disp_w
+                            && (iy_top as u32) < disp_h
+                        {
+                            let px = ((ix as u64) * (iv.img.width as u64) / (disp_w as u64)) as u32;
+                            let py =
+                                ((iy_top as u64) * (iv.img.height as u64) / (disp_h as u64)) as u32;
+                            iv.img.sample_blended(px, py, bg)
+                        } else {
+                            bg
+                        };
+                        let c_bot = if ix >= 0
+                            && iy_bot >= 0
+                            && (ix as u32) < disp_w
+                            && (iy_bot as u32) < disp_h
+                        {
+                            let px = ((ix as u64) * (iv.img.width as u64) / (disp_w as u64)) as u32;
+                            let py =
+                                ((iy_bot as u64) * (iv.img.height as u64) / (disp_h as u64)) as u32;
+                            iv.img.sample_blended(px, py, bg)
+                        } else {
+                            bg
+                        };
+                        self.screen
+                            .set_rgb_cell(col as i16, (row + 1) as i16, '▀', c_top, c_bot);
+                    }
+                }
+
+                self.screen
+                    .draw_text_padded(0, h - 1, w, tr.img_bar, StyleId::ViewerBar);
+            }
+            Modal::Editor(ed) => {
+                self.screen.fill_rect(0, 0, w, h, ' ', StyleId::ViewerText);
+                let mut hdr = String::from(tr.editor_prefix);
+                hdr.push_str(&ed.path);
+                if ed.dirty {
+                    hdr.push_str(" [*]");
+                }
+                self.screen
+                    .draw_text_padded(0, 0, w, &hdr, StyleId::ViewerBar);
+
+                let gutter_w = 6i16;
+                let text_w = (w - gutter_w).max(1) as usize;
+                let rows = (h - 2).max(1) as usize;
+
+                for r in 0..rows {
+                    let li = ed.scroll_line + r;
+                    if li >= ed.lines.len() {
+                        break;
+                    }
+                    let ry = 1 + r as i16;
+                    let mut ln = util::fmt_u64((li + 1) as u64);
+                    while ln.len() < 4 {
+                        ln.insert(0, ' ');
+                    }
+                    ln.push_str("│ ");
+                    self.screen
+                        .draw_text(0, ry, gutter_w, &ln, StyleId::ViewerHexAddr);
+
+                    let line_chars: Vec<char> = ed.lines[li].chars().collect();
+                    let vis: String = line_chars
+                        .iter()
+                        .skip(ed.scroll_col)
+                        .take(text_w)
+                        .collect();
+                    self.screen
+                        .draw_text(gutter_w, ry, text_w as i16, &vis, StyleId::ViewerText);
+
+                    if li == ed.cur_line && ed.cur_col >= ed.scroll_col {
+                        let cx = gutter_w + (ed.cur_col - ed.scroll_col) as i16;
+                        if cx < w {
+                            let ch = line_chars.get(ed.cur_col).copied().unwrap_or(' ');
+                            self.screen.set_cell(cx, ry, ch, StyleId::CursorActive);
+                        }
+                    }
+                }
+
+                if ed.save_prompt {
+                    let mut msg = String::from(" ");
+                    msg.push_str(tr.msg_save_changes);
+                    msg.push(' ');
+                    msg.push_str(tr.prompt_confirm_hint);
+                    self.screen
+                        .draw_text_padded(0, h - 1, w, &msg, StyleId::DialogErr);
+                } else if ed.searching {
+                    let mut sb = String::from(tr.viewer_find);
+                    sb.push_str(&ed.search_input);
+                    self.screen
+                        .draw_text_padded(0, h - 1, w, &sb, StyleId::ViewerBar);
+                } else {
+                    let mut fb = String::from(tr.editor_bar);
+                    fb.push_str(&util::fmt_u64((ed.cur_line + 1) as u64));
+                    fb.push(':');
+                    fb.push_str(&util::fmt_u64((ed.cur_col + 1) as u64));
+                    self.screen
+                        .draw_text_padded(0, h - 1, w, &fb, StyleId::ViewerBar);
+                }
+            }
         }
     }
 
     fn handle_event(&mut self, ev: Event) {
         match ev {
+            Event::Tick => {}
             Event::Resize(w, _h) => {
                 if let Modal::Viewer(ref mut v) = self.modal {
                     v.rebuild_lines(w as usize);
@@ -1120,8 +1673,18 @@ impl App {
         let h = self.screen.height;
         let spans = menu_header_spans(self.tr());
 
+        if matches!(self.modal, Modal::About | Modal::Fetch(_)) {
+            if (me.dwButtonState & (FROM_LEFT_1ST_BUTTON_PRESSED | RIGHTMOST_BUTTON_PRESSED)) != 0 {
+                self.modal = Modal::None;
+            }
+            return;
+        }
+
         if my == 0
-            && !matches!(self.modal, Modal::Viewer(_))
+            && !matches!(
+                self.modal,
+                Modal::Viewer(_) | Modal::ImageViewer(_) | Modal::Editor(_)
+            )
             && (me.dwButtonState & FROM_LEFT_1ST_BUTTON_PRESSED) != 0
         {
             for (i, &(sx, sw)) in spans.iter().enumerate() {
@@ -1156,13 +1719,6 @@ impl App {
                     self.modal = Modal::None;
                     return;
                 }
-            }
-            return;
-        }
-
-        if matches!(self.modal, Modal::About) {
-            if (me.dwButtonState & (FROM_LEFT_1ST_BUTTON_PRESSED | RIGHTMOST_BUTTON_PRESSED)) != 0 {
-                self.modal = Modal::None;
             }
             return;
         }
@@ -1241,6 +1797,12 @@ impl App {
                 self.modal = Modal::None;
                 return;
             }
+            Modal::Fetch(_) => {
+                if vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_SPACE {
+                    self.modal = Modal::None;
+                }
+                return;
+            }
             Modal::Help => {
                 if vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_F1 {
                     self.modal = Modal::None;
@@ -1259,12 +1821,24 @@ impl App {
                 self.handle_rename_attr_key(vk, ch, shift);
                 return;
             }
+            Modal::Search(_) => {
+                self.handle_search_key(vk, ch, shift);
+                return;
+            }
             Modal::Confirm { .. } => {
                 self.handle_confirm_key(vk, ch);
                 return;
             }
             Modal::Viewer(_) => {
                 self.handle_viewer_key(vk, ch);
+                return;
+            }
+            Modal::ImageViewer(_) => {
+                self.handle_image_viewer_key(vk, ch);
+                return;
+            }
+            Modal::Editor(_) => {
+                self.handle_editor_key(vk, ch, ctrl);
                 return;
             }
             Modal::None => {}
@@ -1276,6 +1850,10 @@ impl App {
         }
         if alt && vk == VK_F2 {
             self.open_drive_menu(1);
+            return;
+        }
+        if alt && vk == VK_F7 {
+            self.action_search();
             return;
         }
         if alt && vk == VK_F9 {
@@ -1349,6 +1927,10 @@ impl App {
                             it.selected = true;
                         }
                     }
+                    return;
+                }
+                0x46 => {
+                    self.action_search();
                     return;
                 }
                 0x48 => {
@@ -1539,9 +2121,11 @@ impl App {
 
     fn run_menu_action(&mut self, act: MenuAction) {
         match act {
+            MenuAction::SearchFiles => self.action_search(),
             MenuAction::RenameAttr => self.action_rename_attr(),
             MenuAction::View => self.action_view(),
-            MenuAction::Edit => self.action_edit(),
+            MenuAction::Edit => self.action_edit(false),
+            MenuAction::NewFile => self.action_edit(true),
             MenuAction::Copy => self.action_copy(false),
             MenuAction::Move => self.action_move(false),
             MenuAction::MkDir => self.action_mkdir(),
@@ -1579,6 +2163,7 @@ impl App {
             MenuAction::DriveLeft => self.open_drive_menu(0),
             MenuAction::DriveRight => self.open_drive_menu(1),
             MenuAction::ShowHelp => self.modal = Modal::Help,
+            MenuAction::ShowFetch => self.modal = Modal::Fetch(FetchInfo::collect()),
             MenuAction::ShowAbout => self.modal = Modal::About,
         }
     }
@@ -1651,7 +2236,7 @@ impl App {
             VK_F1 => self.modal = Modal::Help,
             VK_F2 => self.open_drive_menu(self.active),
             VK_F3 => self.action_view(),
-            VK_F4 => self.action_edit(),
+            VK_F4 => self.action_edit(shift),
             VK_F5 => self.action_copy(shift),
             VK_F6 => {
                 if shift {
@@ -1774,8 +2359,125 @@ impl App {
                     self.status = String::from(e);
                 }
             }
+        } else if img::is_image_ext(&item.name) {
+            self.action_view();
         } else {
             fs::shell_open(&full, &pane.path);
+        }
+    }
+
+    fn action_search(&mut self) {
+        let pane = &self.panes[self.active];
+        let root = pane.path.clone();
+        self.modal = Modal::Search(SearchState {
+            root,
+            name_query: String::new(),
+            name_cursor: 0,
+            text_query: String::new(),
+            text_cursor: 0,
+            focus: 0,
+            hits: Vec::new(),
+            cursor: 0,
+            scroll: 0,
+            searched: false,
+        });
+    }
+
+    fn handle_search_key(&mut self, vk: WORD, ch: char, shift: bool) {
+        let jump_to: Option<(String, String, bool)> = match &mut self.modal {
+            Modal::Search(ss) => match vk {
+                VK_ESCAPE => {
+                    self.modal = Modal::None;
+                    return;
+                }
+                VK_TAB => {
+                    let max_f = if ss.hits.is_empty() { 1 } else { 2 };
+                    if shift {
+                        ss.focus = if ss.focus == 0 { max_f } else { ss.focus - 1 };
+                    } else {
+                        ss.focus = if ss.focus >= max_f { 0 } else { ss.focus + 1 };
+                    }
+                    return;
+                }
+                VK_RETURN => {
+                    if ss.focus < 2 {
+                        ss.hits =
+                            fs::search_files(&ss.root, &ss.name_query, &ss.text_query, 400);
+                        ss.searched = true;
+                        ss.cursor = 0;
+                        ss.scroll = 0;
+                        if !ss.hits.is_empty() {
+                            ss.focus = 2;
+                        }
+                        return;
+                    } else if let Some(hit) = ss.hits.get(ss.cursor) {
+                        Some((hit.dir.clone(), hit.name.clone(), false))
+                    } else {
+                        return;
+                    }
+                }
+                VK_F3 if ss.focus == 2 => {
+                    if let Some(hit) = ss.hits.get(ss.cursor) {
+                        if !hit.is_dir {
+                            Some((hit.dir.clone(), hit.name.clone(), true))
+                        } else {
+                            return;
+                        }
+                    } else {
+                        return;
+                    }
+                }
+                VK_UP => {
+                    if ss.focus == 2 {
+                        ss.cursor = ss.cursor.saturating_sub(1);
+                        if ss.cursor < ss.scroll {
+                            ss.scroll = ss.cursor;
+                        }
+                    } else if ss.focus == 1 {
+                        ss.focus = 0;
+                    }
+                    return;
+                }
+                VK_DOWN => {
+                    if ss.focus == 0 {
+                        ss.focus = 1;
+                    } else if ss.focus == 1 && !ss.hits.is_empty() {
+                        ss.focus = 2;
+                    } else if ss.focus == 2 && !ss.hits.is_empty() {
+                        ss.cursor = (ss.cursor + 1).min(ss.hits.len() - 1);
+                        let vis = ((self.screen.height as usize).saturating_sub(10)).max(1);
+                        if ss.cursor >= ss.scroll + vis {
+                            ss.scroll = ss.cursor - vis + 1;
+                        }
+                    }
+                    return;
+                }
+                _ if ss.focus < 2 => {
+                    let (val, cur) = if ss.focus == 0 {
+                        (&mut ss.name_query, &mut ss.name_cursor)
+                    } else {
+                        (&mut ss.text_query, &mut ss.text_cursor)
+                    };
+                    edit_line_input(val, cur, vk, ch);
+                    return;
+                }
+                _ => return,
+            },
+            _ => return,
+        };
+
+        if let Some((dir, name, view_only)) = jump_to {
+            if view_only {
+                let full = util::join_path(&dir, &name);
+                self.modal = Modal::None;
+                self.open_disk_viewer(&full, &name);
+            } else {
+                self.modal = Modal::None;
+                let pane = &mut self.panes[self.active];
+                pane.zip = None;
+                pane.path = dir;
+                pane.refresh(Some(&name));
+            }
         }
     }
 
@@ -1857,47 +2559,12 @@ impl App {
                         }
                         return;
                     }
-                    VK_LEFT if *focus == 0 => {
-                        *name_cursor = name_cursor.saturating_sub(1);
-                        return;
-                    }
-                    VK_RIGHT if *focus == 0 => {
-                        let len = new_name.chars().count();
-                        if *name_cursor < len {
-                            *name_cursor += 1;
-                        }
-                        return;
-                    }
                     VK_LEFT if *focus > 1 => {
                         *focus -= 1;
                         return;
                     }
                     VK_RIGHT if *focus >= 1 && *focus < 4 => {
                         *focus += 1;
-                        return;
-                    }
-                    VK_HOME if *focus == 0 => {
-                        *name_cursor = 0;
-                        return;
-                    }
-                    VK_END if *focus == 0 => {
-                        *name_cursor = new_name.chars().count();
-                        return;
-                    }
-                    VK_BACK if *focus == 0 => {
-                        if *name_cursor > 0 {
-                            let idx = char_to_byte_idx(new_name, *name_cursor - 1);
-                            new_name.remove(idx);
-                            *name_cursor -= 1;
-                        }
-                        return;
-                    }
-                    VK_DELETE if *focus == 0 => {
-                        let len = new_name.chars().count();
-                        if *name_cursor < len {
-                            let idx = char_to_byte_idx(new_name, *name_cursor);
-                            new_name.remove(idx);
-                        }
                         return;
                     }
                     VK_SPACE if *focus >= 1 => {
@@ -1910,19 +2577,17 @@ impl App {
                         }
                         return;
                     }
+                    _ if *focus == 0 => {
+                        edit_line_input(new_name, name_cursor, vk, ch);
+                        return;
+                    }
                     _ => {
-                        if *focus == 0 && ch >= ' ' && ch != '\x7f' {
-                            let idx = char_to_byte_idx(new_name, *name_cursor);
-                            new_name.insert(idx, ch);
-                            *name_cursor += 1;
-                        } else if *focus >= 1 {
-                            match ch.to_ascii_uppercase() {
-                                'R' => *readonly = !*readonly,
-                                'H' => *hidden = !*hidden,
-                                'S' => *system = !*system,
-                                'A' => *archive = !*archive,
-                                _ => {}
-                            }
+                        match ch.to_ascii_uppercase() {
+                            'R' => *readonly = !*readonly,
+                            'H' => *hidden = !*hidden,
+                            'S' => *system = !*system,
+                            'A' => *archive = !*archive,
+                            _ => {}
                         }
                         return;
                     }
@@ -1979,55 +2644,11 @@ impl App {
             };
 
             let full = util::join_path(&dir, target_name);
-            let base = fs::get_file_attrs(&full).unwrap_or(0)
-                & !(FILE_ATTRIBUTE_READONLY
-                    | FILE_ATTRIBUTE_HIDDEN
-                    | FILE_ATTRIBUTE_SYSTEM
-                    | FILE_ATTRIBUTE_ARCHIVE);
-            let mut new_attrs = base;
-            if readonly {
-                new_attrs |= FILE_ATTRIBUTE_READONLY;
-            }
-            if hidden {
-                new_attrs |= FILE_ATTRIBUTE_HIDDEN;
-            }
-            if system {
-                new_attrs |= FILE_ATTRIBUTE_SYSTEM;
-            }
-            if archive {
-                new_attrs |= FILE_ATTRIBUTE_ARCHIVE;
-            }
-            if let Err(e) = fs::set_file_attrs(&full, new_attrs) {
-                self.status = String::from(e);
-                self.panes[self.active].refresh(select_after.as_deref());
-                return;
-            }
+            set_rhsa(&full, readonly, hidden, system, archive);
         } else {
             for name in orig_names {
                 let full = util::join_path(&dir, name);
-                let base = fs::get_file_attrs(&full).unwrap_or(0)
-                    & !(FILE_ATTRIBUTE_READONLY
-                        | FILE_ATTRIBUTE_HIDDEN
-                        | FILE_ATTRIBUTE_SYSTEM
-                        | FILE_ATTRIBUTE_ARCHIVE);
-                let mut new_attrs = base;
-                if readonly {
-                    new_attrs |= FILE_ATTRIBUTE_READONLY;
-                }
-                if hidden {
-                    new_attrs |= FILE_ATTRIBUTE_HIDDEN;
-                }
-                if system {
-                    new_attrs |= FILE_ATTRIBUTE_SYSTEM;
-                }
-                if archive {
-                    new_attrs |= FILE_ATTRIBUTE_ARCHIVE;
-                }
-                if let Err(e) = fs::set_file_attrs(&full, new_attrs) {
-                    self.status = String::from(e);
-                    self.panes[self.active].refresh(None);
-                    return;
-                }
+                set_rhsa(&full, readonly, hidden, system, archive);
             }
         }
 
@@ -2040,7 +2661,7 @@ impl App {
     fn action_view(&mut self) {
         let pane = &self.panes[self.active];
         let item = match pane.items.get(pane.cursor) {
-            Some(it) if !it.is_parent && !it.is_dir => it,
+            Some(it) if !it.is_parent && !it.is_dir => it.clone(),
             _ => return,
         };
 
@@ -2049,8 +2670,20 @@ impl App {
                 let entry = &z.entries[eidx];
                 match fs::extract_zip_entry_to_vec(&z.zip_file, entry, 16 * 1024 * 1024) {
                     Ok(data) => {
-                        let mut vs =
-                            ViewerState::from_bytes(item.name.clone(), entry.uncomp_size, data);
+                        if img::is_image_ext(&item.name) {
+                            if let Ok(decoded) = img::decode_image(&data) {
+                                self.modal = Modal::ImageViewer(ImageViewerState {
+                                    title: item.name,
+                                    raw_bytes: data,
+                                    img: decoded,
+                                    zoom_pct: 0,
+                                    pan_x: 0,
+                                    pan_y: 0,
+                                });
+                                return;
+                            }
+                        }
+                        let mut vs = ViewerState::from_bytes(item.name, entry.uncomp_size, data);
                         vs.rebuild_lines(self.screen.width as usize);
                         self.modal = Modal::Viewer(vs);
                     }
@@ -2061,9 +2694,29 @@ impl App {
         }
 
         let full = util::join_path(&pane.path, &item.name);
-        match fs::read_disk_file_chunk(&full, 0, 2 * 1024 * 1024) {
+        self.open_disk_viewer(&full, &item.name);
+    }
+
+    fn open_disk_viewer(&mut self, full: &str, name: &str) {
+        if img::is_image_ext(name) {
+            if let Ok((data, _)) = fs::read_disk_file_chunk(full, 0, 16 * 1024 * 1024) {
+                if let Ok(decoded) = img::decode_image(&data) {
+                    self.modal = Modal::ImageViewer(ImageViewerState {
+                        title: String::from(full),
+                        raw_bytes: data,
+                        img: decoded,
+                        zoom_pct: 0,
+                        pan_x: 0,
+                        pan_y: 0,
+                    });
+                    return;
+                }
+            }
+        }
+
+        match fs::read_disk_file_chunk(full, 0, 2 * 1024 * 1024) {
             Ok((data, total)) => {
-                let mut vs = ViewerState::from_bytes(full, total, data);
+                let mut vs = ViewerState::from_bytes(String::from(full), total, data);
                 vs.rebuild_lines(self.screen.width as usize);
                 self.modal = Modal::Viewer(vs);
             }
@@ -2071,10 +2724,21 @@ impl App {
         }
     }
 
-    fn action_edit(&mut self) {
+    fn action_edit(&mut self, new_file: bool) {
+        let tr = self.tr();
         let pane = &self.panes[self.active];
         if pane.zip.is_some() {
-            self.status = String::from(self.tr().status_no_edit_zip);
+            self.status = String::from(tr.status_no_edit_zip);
+            return;
+        }
+        if new_file {
+            self.modal = Modal::Input {
+                kind: InputKind::NewFile,
+                title: String::from(tr.title_new_file),
+                prompt: String::from(tr.prompt_new_file),
+                value: String::new(),
+                cursor: 0,
+            };
             return;
         }
         let item = match pane.items.get(pane.cursor) {
@@ -2082,24 +2746,288 @@ impl App {
             _ => return,
         };
         let full = util::join_path(&pane.path, &item.name);
-        let editor = get_env("EDITOR").unwrap_or_else(|| String::from("notepad.exe"));
-        let mut cmd = String::new();
-        cmd.push_str(&editor);
-        cmd.push_str(" \"");
-        cmd.push_str(&full);
-        cmd.push('"');
+        match fs::read_disk_file_chunk(&full, 0, 4 * 1024 * 1024) {
+            Ok((data, _)) => {
+                self.modal = Modal::Editor(EditorState::from_bytes(full, &data));
+            }
+            Err(e) => self.status = String::from(e),
+        }
+    }
 
-        let is_gui_notepad = util::eq_ignore_ascii_case(&editor, "notepad.exe")
-            || util::eq_ignore_ascii_case(&editor, "notepad");
-        if is_gui_notepad {
-            fs::shell_open(&full, &pane.path);
-        } else {
-            self.screen.leave_raw_mode();
-            let res = fs::run_external_wait(&cmd, &pane.path);
-            self.screen.enter_raw_mode();
-            self.panes[self.active].refresh(None);
-            if let Err(e) = res {
-                self.status = String::from(e);
+    fn handle_editor_key(&mut self, vk: WORD, ch: char, ctrl: bool) {
+        let rows = (self.screen.height as usize).saturating_sub(2).max(1);
+        let cols = (self.screen.width as usize).saturating_sub(6).max(1);
+        let tr = self.tr();
+
+        enum EdExit {
+            None,
+            Save,
+            Close(bool), // true = save first
+        }
+        let mut exit = EdExit::None;
+
+        if let Modal::Editor(ref mut ed) = self.modal {
+            if ed.save_prompt {
+                let u = ch.to_ascii_uppercase();
+                if vk == VK_ESCAPE {
+                    ed.save_prompt = false;
+                } else if vk == VK_RETURN || u == 'Y' || u == 'I' {
+                    exit = EdExit::Close(true);
+                } else if u == 'N' {
+                    exit = EdExit::Close(false);
+                }
+            } else if ed.searching {
+                match vk {
+                    VK_ESCAPE => ed.searching = false,
+                    VK_RETURN => {
+                        ed.searching = false;
+                        ed.search_query = ed.search_input.clone();
+                        editor_find_next(ed);
+                    }
+                    VK_BACK => {
+                        ed.search_input.pop();
+                    }
+                    _ => {
+                        if ch >= ' ' && ch != '\x7f' {
+                            ed.search_input.push(ch);
+                        }
+                    }
+                }
+            } else if ctrl && (vk == 0x53 || vk == 0x46) {
+                if vk == 0x53 {
+                    exit = EdExit::Save;
+                } else {
+                    ed.searching = true;
+                    ed.search_input.clear();
+                }
+            } else {
+                match vk {
+                    VK_F2 => exit = EdExit::Save,
+                    VK_F7 => {
+                        ed.searching = true;
+                        ed.search_input.clear();
+                    }
+                    VK_ESCAPE | VK_F10 => {
+                        if ed.dirty {
+                            ed.save_prompt = true;
+                        } else {
+                            exit = EdExit::Close(false);
+                        }
+                    }
+                    VK_UP => {
+                        if ed.cur_line > 0 {
+                            ed.cur_line -= 1;
+                            let len = ed.lines[ed.cur_line].chars().count();
+                            ed.cur_col = ed.cur_col.min(len);
+                        }
+                    }
+                    VK_DOWN => {
+                        if ed.cur_line + 1 < ed.lines.len() {
+                            ed.cur_line += 1;
+                            let len = ed.lines[ed.cur_line].chars().count();
+                            ed.cur_col = ed.cur_col.min(len);
+                        }
+                    }
+                    VK_PRIOR => {
+                        ed.cur_line = ed.cur_line.saturating_sub(rows);
+                        let len = ed.lines[ed.cur_line].chars().count();
+                        ed.cur_col = ed.cur_col.min(len);
+                    }
+                    VK_NEXT => {
+                        ed.cur_line = (ed.cur_line + rows).min(ed.lines.len() - 1);
+                        let len = ed.lines[ed.cur_line].chars().count();
+                        ed.cur_col = ed.cur_col.min(len);
+                    }
+                    VK_LEFT => {
+                        if ed.cur_col > 0 {
+                            ed.cur_col -= 1;
+                        } else if ed.cur_line > 0 {
+                            ed.cur_line -= 1;
+                            ed.cur_col = ed.lines[ed.cur_line].chars().count();
+                        }
+                    }
+                    VK_RIGHT => {
+                        let len = ed.lines[ed.cur_line].chars().count();
+                        if ed.cur_col < len {
+                            ed.cur_col += 1;
+                        } else if ed.cur_line + 1 < ed.lines.len() {
+                            ed.cur_line += 1;
+                            ed.cur_col = 0;
+                        }
+                    }
+                    VK_HOME => ed.cur_col = 0,
+                    VK_END => ed.cur_col = ed.lines[ed.cur_line].chars().count(),
+                    VK_RETURN => {
+                        let bidx = char_to_byte_idx(&ed.lines[ed.cur_line], ed.cur_col);
+                        let tail = ed.lines[ed.cur_line].split_off(bidx);
+                        ed.cur_line += 1;
+                        ed.lines.insert(ed.cur_line, tail);
+                        ed.cur_col = 0;
+                        ed.dirty = true;
+                    }
+                    VK_BACK => {
+                        if ed.cur_col > 0 {
+                            let bidx = char_to_byte_idx(&ed.lines[ed.cur_line], ed.cur_col - 1);
+                            ed.lines[ed.cur_line].remove(bidx);
+                            ed.cur_col -= 1;
+                            ed.dirty = true;
+                        } else if ed.cur_line > 0 {
+                            let removed = ed.lines.remove(ed.cur_line);
+                            ed.cur_line -= 1;
+                            ed.cur_col = ed.lines[ed.cur_line].chars().count();
+                            ed.lines[ed.cur_line].push_str(&removed);
+                            ed.dirty = true;
+                        }
+                    }
+                    VK_DELETE => {
+                        let len = ed.lines[ed.cur_line].chars().count();
+                        if ed.cur_col < len {
+                            let bidx = char_to_byte_idx(&ed.lines[ed.cur_line], ed.cur_col);
+                            ed.lines[ed.cur_line].remove(bidx);
+                            ed.dirty = true;
+                        } else if ed.cur_line + 1 < ed.lines.len() {
+                            let next = ed.lines.remove(ed.cur_line + 1);
+                            ed.lines[ed.cur_line].push_str(&next);
+                            ed.dirty = true;
+                        }
+                    }
+                    VK_TAB => {
+                        let bidx = char_to_byte_idx(&ed.lines[ed.cur_line], ed.cur_col);
+                        ed.lines[ed.cur_line].insert_str(bidx, "    ");
+                        ed.cur_col += 4;
+                        ed.dirty = true;
+                    }
+                    _ => {
+                        if !ctrl && ch >= ' ' && ch != '\x7f' {
+                            let bidx = char_to_byte_idx(&ed.lines[ed.cur_line], ed.cur_col);
+                            ed.lines[ed.cur_line].insert(bidx, ch);
+                            ed.cur_col += 1;
+                            ed.dirty = true;
+                        }
+                    }
+                }
+            }
+            ed.ensure_visible(rows, cols);
+        }
+
+        match exit {
+            EdExit::None => {}
+            EdExit::Save => {
+                if let Modal::Editor(ref mut ed) = self.modal {
+                    let bytes = ed.to_bytes();
+                    match fs::write_disk_file(&ed.path, &bytes) {
+                        Ok(()) => {
+                            ed.dirty = false;
+                            self.status = String::from(tr.status_saved);
+                        }
+                        Err(e) => self.status = String::from(e),
+                    }
+                }
+            }
+            EdExit::Close(save_first) => {
+                let mut leaf_sel: Option<String> = None;
+                if save_first {
+                    if let Modal::Editor(ref ed) = self.modal {
+                        let bytes = ed.to_bytes();
+                        if let Err(e) = fs::write_disk_file(&ed.path, &bytes) {
+                            self.status = String::from(e);
+                            return;
+                        }
+                        leaf_sel = util::parent_path(&ed.path).map(|(_, l)| l);
+                        self.status = String::from(tr.status_saved);
+                    }
+                } else if let Modal::Editor(ref ed) = self.modal {
+                    leaf_sel = util::parent_path(&ed.path).map(|(_, l)| l);
+                }
+                self.modal = Modal::None;
+                self.panes[self.active].refresh(leaf_sel.as_deref());
+                self.panes[self.active ^ 1].refresh(None);
+            }
+        }
+    }
+
+    fn handle_image_viewer_key(&mut self, vk: WORD, ch: char) {
+        let switch_to_hex = match &mut self.modal {
+            Modal::ImageViewer(iv) => {
+                match vk {
+                    VK_ESCAPE | VK_F3 => {
+                        self.modal = Modal::None;
+                        return;
+                    }
+                    VK_SPACE => {
+                        iv.zoom_pct = 0;
+                        iv.pan_x = 0;
+                        iv.pan_y = 0;
+                        return;
+                    }
+                    VK_LEFT => {
+                        iv.pan_x -= 4;
+                        return;
+                    }
+                    VK_RIGHT => {
+                        iv.pan_x += 4;
+                        return;
+                    }
+                    VK_UP => {
+                        iv.pan_y -= 4;
+                        return;
+                    }
+                    VK_DOWN => {
+                        iv.pan_y += 4;
+                        return;
+                    }
+                    VK_ADD => {
+                        iv.zoom_pct = if iv.zoom_pct == 0 {
+                            100
+                        } else {
+                            (iv.zoom_pct + 25).min(400)
+                        };
+                        return;
+                    }
+                    VK_SUBTRACT => {
+                        iv.zoom_pct = if iv.zoom_pct == 0 {
+                            50
+                        } else {
+                            iv.zoom_pct.saturating_sub(25).max(25)
+                        };
+                        return;
+                    }
+                    _ => match ch {
+                        'q' | 'Q' => {
+                            self.modal = Modal::None;
+                            return;
+                        }
+                        '+' | '=' => {
+                            iv.zoom_pct = if iv.zoom_pct == 0 {
+                                100
+                            } else {
+                                (iv.zoom_pct + 25).min(400)
+                            };
+                            return;
+                        }
+                        '-' => {
+                            iv.zoom_pct = if iv.zoom_pct == 0 {
+                                50
+                            } else {
+                                iv.zoom_pct.saturating_sub(25).max(25)
+                            };
+                            return;
+                        }
+                        'h' | 'H' => true,
+                        _ => return,
+                    },
+                }
+            }
+            _ => return,
+        };
+
+        if switch_to_hex {
+            if let Modal::ImageViewer(iv) = core::mem::replace(&mut self.modal, Modal::None) {
+                let total = iv.raw_bytes.len() as u64;
+                let mut vs = ViewerState::from_bytes(iv.title, total, iv.raw_bytes);
+                vs.hex_mode = true;
+                vs.rebuild_lines(self.screen.width as usize);
+                self.modal = Modal::Viewer(vs);
             }
         }
     }
@@ -2328,47 +3256,8 @@ impl App {
                     return;
                 }
                 VK_RETURN => Some((*kind, value.clone())),
-                VK_LEFT => {
-                    *cursor = cursor.saturating_sub(1);
-                    return;
-                }
-                VK_RIGHT => {
-                    let len = value.chars().count();
-                    if *cursor < len {
-                        *cursor += 1;
-                    }
-                    return;
-                }
-                VK_HOME => {
-                    *cursor = 0;
-                    return;
-                }
-                VK_END => {
-                    *cursor = value.chars().count();
-                    return;
-                }
-                VK_BACK => {
-                    if *cursor > 0 {
-                        let byte_idx = char_to_byte_idx(value, *cursor - 1);
-                        value.remove(byte_idx);
-                        *cursor -= 1;
-                    }
-                    return;
-                }
-                VK_DELETE => {
-                    let len = value.chars().count();
-                    if *cursor < len {
-                        let byte_idx = char_to_byte_idx(value, *cursor);
-                        value.remove(byte_idx);
-                    }
-                    return;
-                }
                 _ => {
-                    if ch >= ' ' && ch != '\x7f' {
-                        let byte_idx = char_to_byte_idx(value, *cursor);
-                        value.insert(byte_idx, ch);
-                        *cursor += 1;
-                    }
+                    edit_line_input(value, cursor, vk, ch);
                     return;
                 }
             },
@@ -2393,6 +3282,20 @@ impl App {
                     if !it.is_parent && util::wildcard_match(trimmed, &it.name) {
                         it.selected = select;
                     }
+                }
+            }
+            InputKind::NewFile => {
+                let target = if trimmed.contains(':') || trimmed.starts_with('\\') {
+                    String::from(trimmed)
+                } else {
+                    util::join_path(&self.panes[self.active].path, trimmed)
+                };
+                if fs::file_exists(&target) {
+                    if let Ok((data, _)) = fs::read_disk_file_chunk(&target, 0, 4 * 1024 * 1024) {
+                        self.modal = Modal::Editor(EditorState::from_bytes(target, &data));
+                    }
+                } else {
+                    self.modal = Modal::Editor(EditorState::from_bytes(target, &[]));
                 }
             }
             InputKind::MkDir => {
@@ -2759,6 +3662,116 @@ impl App {
     }
 }
 
+fn set_rhsa(full: &str, readonly: bool, hidden: bool, system: bool, archive: bool) {
+    let base = fs::get_file_attrs(full).unwrap_or(0)
+        & !(FILE_ATTRIBUTE_READONLY
+            | FILE_ATTRIBUTE_HIDDEN
+            | FILE_ATTRIBUTE_SYSTEM
+            | FILE_ATTRIBUTE_ARCHIVE);
+    let mut new_attrs = base;
+    if readonly {
+        new_attrs |= FILE_ATTRIBUTE_READONLY;
+    }
+    if hidden {
+        new_attrs |= FILE_ATTRIBUTE_HIDDEN;
+    }
+    if system {
+        new_attrs |= FILE_ATTRIBUTE_SYSTEM;
+    }
+    if archive {
+        new_attrs |= FILE_ATTRIBUTE_ARCHIVE;
+    }
+    let _ = fs::set_file_attrs(full, new_attrs);
+}
+
+fn draw_input_box(
+    screen: &mut Screen,
+    x: i16,
+    y: i16,
+    box_w: usize,
+    value: &str,
+    cursor: usize,
+    focused: bool,
+) {
+    let chars: Vec<char> = value.chars().collect();
+    let start_ch = if cursor >= box_w {
+        cursor - box_w + 1
+    } else {
+        0
+    };
+    let visible: String = chars.iter().skip(start_ch).take(box_w).collect();
+    let st = if focused {
+        StyleId::DialogInput
+    } else {
+        StyleId::DialogBg
+    };
+    screen.draw_text_padded(x, y, box_w as i16, &visible, st);
+    if focused {
+        let cur_x = x + (cursor - start_ch) as i16;
+        if cur_x < x + box_w as i16 {
+            let cur_ch = chars.get(cursor).copied().unwrap_or(' ');
+            screen.set_cell(cur_x, y, cur_ch, StyleId::CursorActive);
+        }
+    }
+}
+
+fn edit_line_input(value: &mut String, cursor: &mut usize, vk: WORD, ch: char) {
+    match vk {
+        VK_LEFT => *cursor = cursor.saturating_sub(1),
+        VK_RIGHT => {
+            let len = value.chars().count();
+            if *cursor < len {
+                *cursor += 1;
+            }
+        }
+        VK_HOME => *cursor = 0,
+        VK_END => *cursor = value.chars().count(),
+        VK_BACK => {
+            if *cursor > 0 {
+                let idx = char_to_byte_idx(value, *cursor - 1);
+                value.remove(idx);
+                *cursor -= 1;
+            }
+        }
+        VK_DELETE => {
+            let len = value.chars().count();
+            if *cursor < len {
+                let idx = char_to_byte_idx(value, *cursor);
+                value.remove(idx);
+            }
+        }
+        _ => {
+            if ch >= ' ' && ch != '\x7f' {
+                let idx = char_to_byte_idx(value, *cursor);
+                value.insert(idx, ch);
+                *cursor += 1;
+            }
+        }
+    }
+}
+
+fn editor_find_next(ed: &mut EditorState) {
+    if ed.search_query.is_empty() {
+        return;
+    }
+    let q = ed.search_query.to_ascii_lowercase();
+    for i in ed.cur_line..ed.lines.len() {
+        let low = ed.lines[i].to_ascii_lowercase();
+        let start_col = if i == ed.cur_line {
+            char_to_byte_idx(&low, ed.cur_col + 1)
+        } else {
+            0
+        };
+        if start_col <= low.len() {
+            if let Some(pos) = low[start_col..].find(&q) {
+                ed.cur_line = i;
+                ed.cur_col = low[..start_col + pos].chars().count();
+                return;
+            }
+        }
+    }
+}
+
 fn viewer_find_next(v: &mut ViewerState, from_current: bool) {
     if v.search_query.is_empty() {
         return;
@@ -2784,6 +3797,11 @@ fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
         .nth(char_idx)
         .map(|(i, _)| i)
         .unwrap_or(s.len())
+}
+
+fn push_2d(s: &mut String, v: u8) {
+    s.push((b'0' + (v / 10) % 10) as char);
+    s.push((b'0' + (v % 10)) as char);
 }
 
 fn format_hex_line(offset: usize, bytes: &[u8]) -> String {

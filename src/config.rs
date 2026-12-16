@@ -24,7 +24,11 @@ impl AppConfig {
     pub fn default_with_dir(dir: &str) -> Self {
         Self {
             theme: ThemeId::Nord,
-            lang: Lang::En,
+            lang: if is_system_hungarian() {
+                Lang::Hu
+            } else {
+                Lang::En
+            },
             left_path: String::from(dir),
             left_cursor: String::new(),
             right_path: String::from(dir),

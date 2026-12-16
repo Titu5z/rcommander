@@ -414,6 +414,28 @@ pub fn extract_entry<S: ZipSource, W: ZipSink>(
     Ok(())
 }
 
+/// Decompress a zlib-wrapped (RFC 1950) deflate stream (used by PNG IDAT chunks).
+pub fn inflate_zlib_bytes(zlib_data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if zlib_data.len() < 6 {
+        return Err("Zlib stream too short");
+    }
+    let cmf = zlib_data[0];
+    let flg = zlib_data[1];
+    if (cmf & 0x0F) != 8 || (((cmf as u16) << 8 | flg as u16) % 31) != 0 {
+        return Err("Invalid zlib header");
+    }
+    let start = if (flg & 0x20) != 0 { 6 } else { 2 };
+    if zlib_data.len() < start + 4 {
+        return Err("Truncated zlib payload");
+    }
+    let deflate_slice = &zlib_data[start..zlib_data.len() - 4];
+    let mut src = SliceSource(deflate_slice);
+    let mut reader = BufferedZipReader::new(&mut src, 0, deflate_slice.len() as u64);
+    let mut out = Vec::new();
+    let _crc = inflate_stream(&mut reader, &mut out)?;
+    Ok(out)
+}
+
 struct BufferedZipReader<'a, S: ZipSource> {
     src: &'a mut S,
     offset: u64,

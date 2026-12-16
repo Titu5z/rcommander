@@ -706,6 +706,154 @@ pub fn read_disk_file_chunk(path: &str, offset: u64, max_len: usize) -> Result<(
     Ok((buf, total))
 }
 
+pub fn write_disk_file(path: &str, data: &[u8]) -> Result<(), &'static str> {
+    let mut f = WinFile::create_write(path, true)?;
+    f.write_all(data)
+}
+
+pub struct SearchHit {
+    pub dir: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+pub fn search_files(
+    root: &str,
+    name_query: &str,
+    content_query: &str,
+    max_hits: usize,
+) -> Vec<SearchHit> {
+    let pat = name_query.trim();
+    let has_wild = pat.contains('*') || pat.contains('?');
+    let mut norm_pat = String::new();
+    if pat.is_empty() {
+        norm_pat.push('*');
+    } else if has_wild {
+        norm_pat.push_str(pat);
+    } else {
+        norm_pat.push('*');
+        norm_pat.push_str(pat);
+        norm_pat.push('*');
+    }
+    let content_low = content_query.trim().to_ascii_lowercase();
+    let mut hits = Vec::new();
+    search_walk(
+        &util::normalize_dir(root),
+        &norm_pat,
+        content_low.as_bytes(),
+        max_hits,
+        &mut hits,
+    );
+    hits
+}
+
+fn search_walk(
+    dir: &str,
+    pat: &str,
+    content_low: &[u8],
+    max_hits: usize,
+    hits: &mut Vec<SearchHit>,
+) {
+    if hits.len() >= max_hits {
+        return;
+    }
+    let mut find_pat = util::normalize_dir(dir);
+    if !find_pat.ends_with('\\') {
+        find_pat.push('\\');
+    }
+    find_pat.push('*');
+    let wpat = to_wide(&find_pat);
+    let mut data = WIN32_FIND_DATAW::default();
+    let h = unsafe { FindFirstFileW(wpat.as_ptr(), &mut data) };
+    if h == INVALID_HANDLE_VALUE {
+        return;
+    }
+    let mut subdirs = Vec::new();
+    loop {
+        if hits.len() >= max_hits {
+            break;
+        }
+        let name = from_wide_slice(&data.cFileName);
+        if name != "." && name != ".." {
+            let attrs = data.dwFileAttributes;
+            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            let size = ((data.nFileSizeHigh as u64) << 32) | (data.nFileSizeLow as u64);
+
+            if util::wildcard_match(pat, &name) {
+                let matched = if content_low.is_empty() {
+                    true
+                } else if is_dir {
+                    false
+                } else {
+                    let full = util::join_path(dir, &name);
+                    file_contains_icase(&full, content_low)
+                };
+                if matched {
+                    hits.push(SearchHit {
+                        dir: String::from(dir),
+                        name: name.clone(),
+                        is_dir,
+                        size,
+                    });
+                }
+            }
+            if is_dir && !is_reparse {
+                subdirs.push(util::join_path(dir, &name));
+            }
+        }
+        if unsafe { FindNextFileW(h, &mut data) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        FindClose(h);
+    }
+    for sub in subdirs {
+        if hits.len() >= max_hits {
+            break;
+        }
+        search_walk(&sub, pat, content_low, max_hits, hits);
+    }
+}
+
+fn file_contains_icase(path: &str, needle_low: &[u8]) -> bool {
+    if needle_low.is_empty() {
+        return true;
+    }
+    let mut f = match WinFile::open_read(path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let len = f.len().min(4 * 1024 * 1024) as usize;
+    if len < needle_low.len() {
+        return false;
+    }
+    let mut buf = vec![0u8; len];
+    let n = match f.read_at_exact(0, &mut buf) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    buf.truncate(n);
+    if buf.len() < needle_low.len() {
+        return false;
+    }
+    for w in buf.windows(needle_low.len()) {
+        let mut ok = true;
+        for (i, &nb) in needle_low.iter().enumerate() {
+            if w[i].to_ascii_lowercase() != nb {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn shell_open(path: &str, dir: &str) {
     let op = to_wide("open");
     let wp = to_wide(path);
@@ -868,6 +1016,13 @@ mod tests {
         set_file_attrs(&hello_path, orig_attrs | FILE_ATTRIBUTE_READONLY).unwrap();
         assert_ne!(get_file_attrs(&hello_path).unwrap() & FILE_ATTRIBUTE_READONLY, 0);
         set_file_attrs(&hello_path, orig_attrs & !FILE_ATTRIBUTE_READONLY).unwrap();
+
+        let hits_name = search_files(&src_str, "big", "", 50);
+        assert_eq!(hits_name.len(), 1);
+        assert_eq!(hits_name[0].name, "big.txt");
+
+        let hits_content = search_files(&src_str, "*.txt", "Rcommander", 50);
+        assert_eq!(hits_content.len(), 2);
 
         // Cleanup via our own recursive deleter
         delete_disk_recursive(&base.to_string_lossy()).unwrap();

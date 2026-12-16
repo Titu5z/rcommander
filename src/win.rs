@@ -255,6 +255,52 @@ pub struct STARTUPINFOW {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct SYSTEM_INFO {
+    pub wProcessorArchitecture: WORD,
+    pub wReserved: WORD,
+    pub dwPageSize: DWORD,
+    pub lpMinimumApplicationAddress: *mut c_void,
+    pub lpMaximumApplicationAddress: *mut c_void,
+    pub dwActiveProcessorMask: usize,
+    pub dwNumberOfProcessors: DWORD,
+    pub dwProcessorType: DWORD,
+    pub dwAllocationGranularity: DWORD,
+    pub wProcessorLevel: WORD,
+    pub wProcessorRevision: WORD,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub struct MEMORYSTATUSEX {
+    pub dwLength: DWORD,
+    pub dwMemoryLoad: DWORD,
+    pub ullTotalPhys: u64,
+    pub ullAvailPhys: u64,
+    pub ullTotalPageFile: u64,
+    pub ullAvailPageFile: u64,
+    pub ullTotalVirtual: u64,
+    pub ullAvailVirtual: u64,
+    pub ullAvailExtendedVirtual: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct OSVERSIONINFOW {
+    pub dwOSVersionInfoSize: DWORD,
+    pub dwMajorVersion: DWORD,
+    pub dwMinorVersion: DWORD,
+    pub dwBuildNumber: DWORD,
+    pub dwPlatformId: DWORD,
+    pub szCSDVersion: [WCHAR; 128],
+}
+
+impl Default for OSVERSIONINFOW {
+    fn default() -> Self {
+        unsafe { core::mem::zeroed() }
+    }
+}
+#[repr(C)]
 #[derive(Default)]
 pub struct PROCESS_INFORMATION {
     pub hProcess: HANDLE,
@@ -387,6 +433,12 @@ unsafe extern "system" {
     pub fn FileTimeToLocalFileTime(lpFileTime: *const FILETIME, lpLocalFileTime: *mut FILETIME) -> BOOL;
     pub fn FileTimeToSystemTime(lpFileTime: *const FILETIME, lpSystemTime: *mut SYSTEMTIME) -> BOOL;
     pub fn GetEnvironmentVariableW(lpName: *const WCHAR, lpBuffer: *mut WCHAR, nSize: DWORD) -> DWORD;
+    pub fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+    pub fn GetUserDefaultUILanguage() -> WORD;
+    pub fn GetTickCount64() -> u64;
+    pub fn GetSystemInfo(lpSystemInfo: *mut SYSTEM_INFO);
+    pub fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> BOOL;
+    pub fn GetComputerNameW(lpBuffer: *mut WCHAR, nSize: *mut DWORD) -> BOOL;
 
     pub fn CreateProcessW(
         lpApplicationName: *const WCHAR,
@@ -401,6 +453,11 @@ unsafe extern "system" {
         lpProcessInformation: *mut PROCESS_INFORMATION,
     ) -> BOOL;
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    pub fn RtlGetVersion(lpVersionInformation: *mut OSVERSIONINFOW) -> i32;
 }
 
 #[link(name = "shell32")]
@@ -540,4 +597,54 @@ pub fn filetime_to_dos_parts(ft: FILETIME) -> (u16, u8, u8, u8, u8) {
         }
     }
     (1980, 1, 1, 0, 0)
+}
+
+pub fn local_time_now() -> SYSTEMTIME {
+    let mut st = SYSTEMTIME::default();
+    unsafe {
+        GetLocalTime(&mut st);
+    }
+    st
+}
+
+pub fn is_system_hungarian() -> bool {
+    let lang_id = unsafe { GetUserDefaultUILanguage() };
+    (lang_id & 0x03FF) == 0x0E
+}
+
+pub fn computer_name() -> String {
+    let mut buf = [0u16; 64];
+    let mut len = buf.len() as DWORD;
+    if unsafe { GetComputerNameW(buf.as_mut_ptr(), &mut len) } != 0 && len > 0 {
+        from_wide_slice(&buf[..len as usize])
+    } else {
+        String::from("WINDOWS-PC")
+    }
+}
+
+pub fn cpu_brand_string() -> String {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::__cpuid;
+        let max_ext = __cpuid(0x8000_0000).eax;
+        if max_ext >= 0x8000_0004 {
+            let mut bytes = [0u8; 48];
+            for (i, leaf) in [0x8000_0002u32, 0x8000_0003, 0x8000_0004].iter().enumerate() {
+                let r = __cpuid(*leaf);
+                let base = i * 16;
+                bytes[base..base + 4].copy_from_slice(&r.eax.to_le_bytes());
+                bytes[base + 4..base + 8].copy_from_slice(&r.ebx.to_le_bytes());
+                bytes[base + 8..base + 12].copy_from_slice(&r.ecx.to_le_bytes());
+                bytes[base + 12..base + 16].copy_from_slice(&r.edx.to_le_bytes());
+            }
+            let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+            if let Ok(s) = core::str::from_utf8(&bytes[..end]) {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return String::from(trimmed);
+                }
+            }
+        }
+    }
+    String::from("x86_64 CPU")
 }

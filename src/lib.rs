@@ -5,6 +5,7 @@ extern crate alloc;
 pub mod app;
 pub mod config;
 pub mod fs;
+pub mod img;
 pub mod lang;
 pub mod theme;
 pub mod tui;

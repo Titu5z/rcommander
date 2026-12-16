@@ -9,19 +9,26 @@ pub enum Event {
     Key(KEY_EVENT_RECORD),
     Mouse(MOUSE_EVENT_RECORD),
     Resize(i16, i16),
+    Tick,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CellStyle {
+    Themed(StyleId),
+    Direct(Rgb, Rgb),
 }
 
 #[derive(Clone, Copy)]
 struct Cell {
     ch: char,
-    style: StyleId,
+    style: CellStyle,
 }
 
 impl Default for Cell {
     fn default() -> Self {
         Self {
             ch: ' ',
-            style: StyleId::PanelNormal,
+            style: CellStyle::Themed(StyleId::PanelNormal),
         }
     }
 }
@@ -142,7 +149,10 @@ impl Screen {
     }
 
     pub fn clear(&mut self, style: StyleId) {
-        let cell = Cell { ch: ' ', style };
+        let cell = Cell {
+            ch: ' ',
+            style: CellStyle::Themed(style),
+        };
         for c in &mut self.cells {
             *c = cell;
         }
@@ -154,7 +164,22 @@ impl Screen {
             return;
         }
         let idx = (y as usize) * (self.width as usize) + (x as usize);
-        self.cells[idx] = Cell { ch, style };
+        self.cells[idx] = Cell {
+            ch,
+            style: CellStyle::Themed(style),
+        };
+    }
+
+    #[inline]
+    pub fn set_rgb_cell(&mut self, x: i16, y: i16, ch: char, fg: Rgb, bg: Rgb) {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let idx = (y as usize) * (self.width as usize) + (x as usize);
+        self.cells[idx] = Cell {
+            ch,
+            style: CellStyle::Direct(fg, bg),
+        };
     }
 
     pub fn fill_rect(&mut self, x: i16, y: i16, w: i16, h: i16, ch: char, style: StyleId) {
@@ -172,7 +197,7 @@ impl Screen {
                 let sx = x + w + dx;
                 if sx >= 0 && sy >= 0 && sx < self.width && sy < self.height {
                     let idx = (sy as usize) * (self.width as usize) + (sx as usize);
-                    self.cells[idx].style = StyleId::Shadow;
+                    self.cells[idx].style = CellStyle::Themed(StyleId::Shadow);
                 }
             }
         }
@@ -181,7 +206,7 @@ impl Screen {
             let sy = y + h;
             if sx >= 0 && sy >= 0 && sx < self.width && sy < self.height {
                 let idx = (sy as usize) * (self.width as usize) + (sx as usize);
-                self.cells[idx].style = StyleId::Shadow;
+                self.cells[idx].style = CellStyle::Themed(StyleId::Shadow);
             }
         }
     }
@@ -262,7 +287,10 @@ impl Screen {
             let row_start = y * w;
             for x in 0..w {
                 let cell = self.cells[row_start + x];
-                let (fg, bg) = pal.colors(cell.style);
+                let (fg, bg) = match cell.style {
+                    CellStyle::Themed(s) => pal.colors(s),
+                    CellStyle::Direct(f, b) => (f, b),
+                };
                 if last_fg != Some(fg) || last_bg != Some(bg) {
                     if last_fg != Some(fg) {
                         self.vt_buf.extend_from_slice(b"\x1b[38;2;");
@@ -309,9 +337,15 @@ impl Screen {
         self.fallback_buf.reserve(self.cells.len());
         for c in &self.cells {
             let u = c.ch as u32;
+            let attr = match c.style {
+                CellStyle::Themed(s) => Theme::fallback_win_attr(s),
+                CellStyle::Direct(fg, bg) => {
+                    rgb_to_ansi16(fg) | (rgb_to_ansi16(bg) << 4)
+                }
+            };
             self.fallback_buf.push(CHAR_INFO {
                 UnicodeChar: if u <= 0xFFFF { u as u16 } else { b'?' as u16 },
-                Attributes: Theme::fallback_win_attr(c.style),
+                Attributes: attr,
             });
         }
         let mut info = CONSOLE_SCREEN_BUFFER_INFO::default();
@@ -346,6 +380,14 @@ impl Screen {
         let mut rec = INPUT_RECORD::default();
         let mut read = 0u32;
         loop {
+            let wait = unsafe { WaitForSingleObject(self.h_in, 1000) };
+            if wait != WAIT_OBJECT_0 {
+                return Some(Event::Tick);
+            }
+            let mut avail = 0u32;
+            if unsafe { GetNumberOfConsoleInputEvents(self.h_in, &mut avail) } == 0 || avail == 0 {
+                return Some(Event::Tick);
+            }
             if unsafe { ReadConsoleInputW(self.h_in, &mut rec, 1, &mut read) } == 0 || read == 0 {
                 return None;
             }
@@ -378,6 +420,15 @@ impl Drop for Screen {
     fn drop(&mut self) {
         self.leave_raw_mode();
     }
+}
+
+#[inline]
+fn rgb_to_ansi16(c: Rgb) -> u16 {
+    let r = if c.0 >= 128 { 4 } else { 0 };
+    let g = if c.1 >= 128 { 2 } else { 0 };
+    let b = if c.2 >= 128 { 1 } else { 0 };
+    let bright = if c.0 > 192 || c.1 > 192 || c.2 > 192 { 8 } else { 0 };
+    r | g | b | bright
 }
 
 #[inline]
