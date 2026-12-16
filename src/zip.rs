@@ -1,0 +1,933 @@
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::util;
+
+#[derive(Clone, Debug)]
+pub struct ZipEntry {
+    pub name: String, // Normalized forward-slash path, no leading '/', dirs end with '/' or is_dir=true
+    pub is_dir: bool,
+    pub method: u16,
+    pub crc32: u32,
+    pub comp_size: u64,
+    pub uncomp_size: u64,
+    pub local_offset: u64,
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub min: u8,
+}
+
+#[derive(Clone, Debug)]
+pub struct ZipVirtualItem {
+    pub name: String,
+    pub full_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub min: u8,
+    pub entry_index: Option<usize>, // Some(idx) for explicit file/dir entry, None for synthesized dir
+}
+
+pub trait ZipSource {
+    fn file_len(&self) -> u64;
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, &'static str>;
+}
+
+pub trait ZipSink {
+    fn write_all(&mut self, data: &[u8]) -> Result<(), &'static str>;
+}
+
+impl ZipSink for Vec<u8> {
+    fn write_all(&mut self, data: &[u8]) -> Result<(), &'static str> {
+        self.extend_from_slice(data);
+        Ok(())
+    }
+}
+
+pub struct SliceSource<'a>(pub &'a [u8]);
+
+impl<'a> ZipSource for SliceSource<'a> {
+    fn file_len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, &'static str> {
+        let off = offset as usize;
+        if off >= self.0.len() {
+            return Ok(0);
+        }
+        let n = (self.0.len() - off).min(buf.len());
+        buf[..n].copy_from_slice(&self.0[off..off + n]);
+        Ok(n)
+    }
+}
+
+#[inline]
+fn u16_le(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+
+#[inline]
+fn u32_le(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+#[inline]
+fn u64_le(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes([
+        b[o],
+        b[o + 1],
+        b[o + 2],
+        b[o + 3],
+        b[o + 4],
+        b[o + 5],
+        b[o + 6],
+        b[o + 7],
+    ])
+}
+
+pub fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    crc = !crc;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn decode_zip_name(bytes: &[u8], utf8_flag: bool) -> String {
+    if utf8_flag {
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            return normalize_zip_path(s);
+        }
+    }
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        return normalize_zip_path(s);
+    }
+    // Fallback Latin1/CP437-ish ASCII-safe mapping
+    let mut s = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b < 0x80 {
+            s.push(b as char);
+        } else {
+            s.push(b as char);
+        }
+    }
+    normalize_zip_path(&s)
+}
+
+fn normalize_zip_path(raw: &str) -> String {
+    let mut s = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch == '\\' {
+            s.push('/');
+        } else {
+            s.push(ch);
+        }
+    }
+    let trimmed = s.trim_start_matches('/');
+    String::from(trimmed)
+}
+
+fn dos_datetime(time: u16, date: u16) -> (u16, u8, u8, u8, u8) {
+    let year = 1980 + ((date >> 9) & 0x7F);
+    let month = ((date >> 5) & 0x0F).clamp(1, 12) as u8;
+    let day = (date & 0x1F).clamp(1, 31) as u8;
+    let hour = ((time >> 11) & 0x1F).min(23) as u8;
+    let min = ((time >> 5) & 0x3F).min(59) as u8;
+    (year, month, day, hour, min)
+}
+
+pub fn parse_central_directory<S: ZipSource>(src: &mut S) -> Result<Vec<ZipEntry>, &'static str> {
+    let file_len = src.file_len();
+    if file_len < 22 {
+        return Err("File too small to be a ZIP");
+    }
+    let search_len = file_len.min(65535 + 22) as usize;
+    let search_start = file_len - search_len as u64;
+    let mut tail = vec![0u8; search_len];
+    let n = src.read_at(search_start, &mut tail)?;
+    tail.truncate(n);
+
+    let mut eocd_rel = None;
+    if tail.len() >= 22 {
+        for i in (0..=tail.len() - 22).rev() {
+            if tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+                let cmt_len = u16_le(&tail, i + 20) as usize;
+                if i + 22 + cmt_len == tail.len() {
+                    eocd_rel = Some(i);
+                    break;
+                }
+            }
+        }
+    }
+    let eocd_pos = eocd_rel.ok_or("ZIP End of Central Directory not found")?;
+    let mut cd_size = u32_le(&tail, eocd_pos + 12) as u64;
+    let mut cd_offset = u32_le(&tail, eocd_pos + 16) as u64;
+    let total_entries16 = u16_le(&tail, eocd_pos + 10);
+
+    // Check ZIP64 EOCD Locator if needed
+    if cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF || total_entries16 == 0xFFFF {
+        if eocd_pos >= 20 && tail[eocd_pos - 20..eocd_pos - 16] == [0x50, 0x4b, 0x06, 0x07] {
+            let z64_off = u64_le(&tail, eocd_pos - 12);
+            let mut z64 = [0u8; 56];
+            if src.read_at(z64_off, &mut z64)? == 56 && z64[0..4] == [0x50, 0x4b, 0x06, 0x06] {
+                cd_size = u64_le(&z64, 40);
+                cd_offset = u64_le(&z64, 48);
+            }
+        }
+    }
+
+    if cd_offset + cd_size > file_len || cd_size > 128 * 1024 * 1024 {
+        return Err("Invalid ZIP Central Directory bounds");
+    }
+
+    let mut cd_buf = vec![0u8; cd_size as usize];
+    let mut read_done = 0usize;
+    while read_done < cd_buf.len() {
+        let got = src.read_at(cd_offset + read_done as u64, &mut cd_buf[read_done..])?;
+        if got == 0 {
+            break;
+        }
+        read_done += got;
+    }
+    cd_buf.truncate(read_done);
+
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while pos + 46 <= cd_buf.len() {
+        if cd_buf[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            break;
+        }
+        let flags = u16_le(&cd_buf, pos + 8);
+        let method = u16_le(&cd_buf, pos + 10);
+        let mod_time = u16_le(&cd_buf, pos + 12);
+        let mod_date = u16_le(&cd_buf, pos + 14);
+        let crc32 = u32_le(&cd_buf, pos + 16);
+        let mut comp_size = u32_le(&cd_buf, pos + 20) as u64;
+        let mut uncomp_size = u32_le(&cd_buf, pos + 24) as u64;
+        let name_len = u16_le(&cd_buf, pos + 28) as usize;
+        let extra_len = u16_le(&cd_buf, pos + 30) as usize;
+        let cmt_len = u16_le(&cd_buf, pos + 32) as usize;
+        let ext_attr = u32_le(&cd_buf, pos + 38);
+        let mut local_offset = u32_le(&cd_buf, pos + 42) as u64;
+
+        let rec_end = pos + 46 + name_len + extra_len + cmt_len;
+        if rec_end > cd_buf.len() {
+            break;
+        }
+
+        let name_bytes = &cd_buf[pos + 46..pos + 46 + name_len];
+        let extra_bytes = &cd_buf[pos + 46 + name_len..pos + 46 + name_len + extra_len];
+
+        // Parse ZIP64 extra field (tag 0x0001)
+        if comp_size == 0xFFFF_FFFF || uncomp_size == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
+            let mut ep = 0usize;
+            while ep + 4 <= extra_bytes.len() {
+                let tag = u16_le(extra_bytes, ep);
+                let sz = u16_le(extra_bytes, ep + 2) as usize;
+                ep += 4;
+                if ep + sz > extra_bytes.len() {
+                    break;
+                }
+                if tag == 0x0001 {
+                    let mut zp = ep;
+                    if uncomp_size == 0xFFFF_FFFF && zp + 8 <= ep + sz {
+                        uncomp_size = u64_le(extra_bytes, zp);
+                        zp += 8;
+                    }
+                    if comp_size == 0xFFFF_FFFF && zp + 8 <= ep + sz {
+                        comp_size = u64_le(extra_bytes, zp);
+                        zp += 8;
+                    }
+                    if local_offset == 0xFFFF_FFFF && zp + 8 <= ep + sz {
+                        local_offset = u64_le(extra_bytes, zp);
+                    }
+                    break;
+                }
+                ep += sz;
+            }
+        }
+
+        let mut name = decode_zip_name(name_bytes, (flags & 0x0800) != 0);
+        let is_dir = name.ends_with('/') || (ext_attr & 0x10 != 0);
+        if name.ends_with('/') {
+            name.pop();
+        }
+        if !name.is_empty() {
+            let (year, month, day, hour, min) = dos_datetime(mod_time, mod_date);
+            entries.push(ZipEntry {
+                name,
+                is_dir,
+                method,
+                crc32,
+                comp_size,
+                uncomp_size,
+                local_offset,
+                year,
+                month,
+                day,
+                hour,
+                min,
+            });
+        }
+        pos = rec_end;
+    }
+
+    Ok(entries)
+}
+
+/// List direct children inside `subpath` (e.g. `""` for zip root, `"a/b"` for subdir).
+pub fn list_virtual_dir(entries: &[ZipEntry], subpath: &str) -> Vec<ZipVirtualItem> {
+    let prefix = subpath.trim_matches('/');
+    let mut items: Vec<ZipVirtualItem> = Vec::new();
+
+    for (idx, e) in entries.iter().enumerate() {
+        let rel = if prefix.is_empty() {
+            e.name.as_str()
+        } else if let Some(rest) = e.name.strip_prefix(prefix) {
+            if let Some(stripped) = rest.strip_prefix('/') {
+                stripped
+            } else {
+                continue;
+            }
+        } else {
+            continue;
+        };
+
+        if rel.is_empty() {
+            continue;
+        }
+
+        if let Some(slash) = rel.find('/') {
+            let dir_name = &rel[..slash];
+            if dir_name.is_empty() {
+                continue;
+            }
+            if !items.iter().any(|x| x.is_dir && util::eq_ignore_ascii_case(&x.name, dir_name)) {
+                let mut full_path = String::new();
+                if !prefix.is_empty() {
+                    full_path.push_str(prefix);
+                    full_path.push('/');
+                }
+                full_path.push_str(dir_name);
+                items.push(ZipVirtualItem {
+                    name: String::from(dir_name),
+                    full_path,
+                    is_dir: true,
+                    size: 0,
+                    year: e.year,
+                    month: e.month,
+                    day: e.day,
+                    hour: e.hour,
+                    min: e.min,
+                    entry_index: None,
+                });
+            }
+        } else if e.is_dir {
+            if !items.iter().any(|x| x.is_dir && util::eq_ignore_ascii_case(&x.name, rel)) {
+                items.push(ZipVirtualItem {
+                    name: String::from(rel),
+                    full_path: e.name.clone(),
+                    is_dir: true,
+                    size: 0,
+                    year: e.year,
+                    month: e.month,
+                    day: e.day,
+                    hour: e.hour,
+                    min: e.min,
+                    entry_index: Some(idx),
+                });
+            }
+        } else {
+            items.push(ZipVirtualItem {
+                name: String::from(rel),
+                full_path: e.name.clone(),
+                is_dir: false,
+                size: e.uncomp_size,
+                year: e.year,
+                month: e.month,
+                day: e.day,
+                hour: e.hour,
+                min: e.min,
+                entry_index: Some(idx),
+            });
+        }
+    }
+
+    items
+}
+
+pub fn extract_entry<S: ZipSource, W: ZipSink>(
+    src: &mut S,
+    entry: &ZipEntry,
+    sink: &mut W,
+) -> Result<(), &'static str> {
+    if entry.is_dir {
+        return Ok(());
+    }
+    let mut lfh = [0u8; 30];
+    if src.read_at(entry.local_offset, &mut lfh)? != 30 || lfh[0..4] != [0x50, 0x4b, 0x03, 0x04] {
+        return Err("Invalid ZIP Local File Header");
+    }
+    let name_len = u16_le(&lfh, 26) as u64;
+    let extra_len = u16_le(&lfh, 28) as u64;
+    let data_offset = entry.local_offset + 30 + name_len + extra_len;
+
+    let mut reader = BufferedZipReader::new(src, data_offset, entry.comp_size);
+    let mut crc = 0u32;
+
+    match entry.method {
+        0 => {
+            // Stored
+            let mut rem = entry.uncomp_size;
+            let mut buf = [0u8; 16384];
+            while rem > 0 {
+                let want = (rem as usize).min(buf.len());
+                let got = reader.read_raw(&mut buf[..want])?;
+                if got == 0 {
+                    return Err("Unexpected EOF in stored ZIP entry");
+                }
+                crc = crc32_update(crc, &buf[..got]);
+                sink.write_all(&buf[..got])?;
+                rem -= got as u64;
+            }
+        }
+        8 => {
+            // Deflate (RFC 1951)
+            crc = inflate_stream(&mut reader, sink)?;
+        }
+        _ => return Err("Unsupported ZIP compression method (only Store & Deflate)"),
+    }
+
+    if crc != entry.crc32 && entry.uncomp_size > 0 {
+        return Err("ZIP CRC32 mismatch");
+    }
+    Ok(())
+}
+
+struct BufferedZipReader<'a, S: ZipSource> {
+    src: &'a mut S,
+    offset: u64,
+    remaining: u64,
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
+    bit_buf: u64,
+    bit_cnt: u8,
+}
+
+impl<'a, S: ZipSource> BufferedZipReader<'a, S> {
+    fn new(src: &'a mut S, start: u64, comp_size: u64) -> Self {
+        Self {
+            src,
+            offset: start,
+            remaining: comp_size,
+            buf: vec![0u8; 32768],
+            pos: 0,
+            len: 0,
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    fn refill(&mut self) -> Result<bool, &'static str> {
+        if self.remaining == 0 {
+            return Ok(false);
+        }
+        let want = (self.remaining as usize).min(self.buf.len());
+        let got = self.src.read_at(self.offset, &mut self.buf[..want])?;
+        if got == 0 {
+            self.remaining = 0;
+            return Ok(false);
+        }
+        self.offset += got as u64;
+        self.remaining -= got as u64;
+        self.pos = 0;
+        self.len = got;
+        Ok(true)
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> Result<u8, &'static str> {
+        if self.pos >= self.len && !self.refill()? {
+            return Err("Unexpected end of deflate stream");
+        }
+        let b = self.buf[self.pos];
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_raw(&mut self, out: &mut [u8]) -> Result<usize, &'static str> {
+        if self.pos >= self.len && !self.refill()? {
+            return Ok(0);
+        }
+        let n = (self.len - self.pos).min(out.len());
+        out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+
+    #[inline]
+    fn ensure_bits(&mut self, n: u8) -> Result<(), &'static str> {
+        while self.bit_cnt < n {
+            let b = self.next_byte()? as u64;
+            self.bit_buf |= b << self.bit_cnt;
+            self.bit_cnt += 8;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn read_bits(&mut self, n: u8) -> Result<u32, &'static str> {
+        if n == 0 {
+            return Ok(0);
+        }
+        self.ensure_bits(n)?;
+        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
+        self.bit_buf >>= n;
+        self.bit_cnt -= n;
+        Ok(val)
+    }
+
+    fn align_byte(&mut self) {
+        let drop = self.bit_cnt & 7;
+        self.bit_buf >>= drop;
+        self.bit_cnt -= drop;
+    }
+
+    fn read_aligned_u16(&mut self) -> Result<u16, &'static str> {
+        let b0 = if self.bit_cnt >= 8 {
+            let v = (self.bit_buf & 0xFF) as u8;
+            self.bit_buf >>= 8;
+            self.bit_cnt -= 8;
+            v
+        } else {
+            self.next_byte()?
+        };
+        let b1 = if self.bit_cnt >= 8 {
+            let v = (self.bit_buf & 0xFF) as u8;
+            self.bit_buf >>= 8;
+            self.bit_cnt -= 8;
+            v
+        } else {
+            self.next_byte()?
+        };
+        Ok(u16::from_le_bytes([b0, b1]))
+    }
+}
+
+const MAX_BITS: usize = 15;
+
+struct HuffTree {
+    counts: [u16; MAX_BITS + 1],
+    symbols: Vec<u16>,
+}
+
+impl HuffTree {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, &'static str> {
+        let mut counts = [0u16; MAX_BITS + 1];
+        for &l in lengths {
+            if (l as usize) > MAX_BITS {
+                return Err("Invalid Huffman code length");
+            }
+            if l > 0 {
+                counts[l as usize] += 1;
+            }
+        }
+        let mut offs = [0u16; MAX_BITS + 1];
+        let mut total = 0u16;
+        for bits in 1..=MAX_BITS {
+            offs[bits] = total;
+            total += counts[bits];
+        }
+        let mut symbols = vec![0u16; total as usize];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l > 0 {
+                let idx = offs[l as usize] as usize;
+                offs[l as usize] += 1;
+                symbols[idx] = sym as u16;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+
+    #[inline]
+    fn decode<S: ZipSource>(&self, br: &mut BufferedZipReader<'_, S>) -> Result<u16, &'static str> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..=MAX_BITS {
+            code |= br.read_bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        Err("Invalid Huffman symbol")
+    }
+}
+
+fn fixed_trees() -> Result<(HuffTree, HuffTree), &'static str> {
+    let mut lit = [0u8; 288];
+    for i in 0..=143 {
+        lit[i] = 8;
+    }
+    for i in 144..=255 {
+        lit[i] = 9;
+    }
+    for i in 256..=279 {
+        lit[i] = 7;
+    }
+    for i in 280..=287 {
+        lit[i] = 8;
+    }
+    let dist = [5u8; 32];
+    Ok((HuffTree::from_lengths(&lit)?, HuffTree::from_lengths(&dist)?))
+}
+
+fn dynamic_trees<S: ZipSource>(br: &mut BufferedZipReader<'_, S>) -> Result<(HuffTree, HuffTree), &'static str> {
+    const ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+    let hlit = br.read_bits(5)? as usize + 257;
+    let hdist = br.read_bits(5)? as usize + 1;
+    let hclen = br.read_bits(4)? as usize + 4;
+    if hlit > 288 || hdist > 32 {
+        return Err("Invalid dynamic Huffman header");
+    }
+
+    let mut cl_lens = [0u8; 19];
+    for i in 0..hclen {
+        cl_lens[ORDER[i]] = br.read_bits(3)? as u8;
+    }
+    let cl_tree = HuffTree::from_lengths(&cl_lens)?;
+
+    let total = hlit + hdist;
+    let mut lens = vec![0u8; total];
+    let mut i = 0usize;
+    while i < total {
+        let sym = cl_tree.decode(br)? as usize;
+        if sym < 16 {
+            lens[i] = sym as u8;
+            i += 1;
+        } else {
+            let (val, rep) = match sym {
+                16 => {
+                    if i == 0 {
+                        return Err("Invalid repeat code in Huffman table");
+                    }
+                    (lens[i - 1], br.read_bits(2)? as usize + 3)
+                }
+                17 => (0u8, br.read_bits(3)? as usize + 3),
+                18 => (0u8, br.read_bits(7)? as usize + 11),
+                _ => return Err("Invalid code length symbol"),
+            };
+            if i + rep > total {
+                return Err("Huffman code length overflow");
+            }
+            for _ in 0..rep {
+                lens[i] = val;
+                i += 1;
+            }
+        }
+    }
+
+    Ok((
+        HuffTree::from_lengths(&lens[..hlit])?,
+        HuffTree::from_lengths(&lens[hlit..])?,
+    ))
+}
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+fn inflate_stream<S: ZipSource, W: ZipSink>(
+    br: &mut BufferedZipReader<'_, S>,
+    sink: &mut W,
+) -> Result<u32, &'static str> {
+    const WIN_SIZE: usize = 32768;
+    const WIN_MASK: usize = WIN_SIZE - 1;
+    let mut win = vec![0u8; WIN_SIZE];
+    let mut wpos = 0usize;
+    let mut out_chunk = vec![0u8; 16384];
+    let mut opos = 0usize;
+    let mut crc = 0u32;
+
+    macro_rules! push_byte {
+        ($b:expr) => {{
+            let byte = $b;
+            win[wpos] = byte;
+            wpos = (wpos + 1) & WIN_MASK;
+            out_chunk[opos] = byte;
+            opos += 1;
+            if opos == out_chunk.len() {
+                crc = crc32_update(crc, &out_chunk);
+                sink.write_all(&out_chunk)?;
+                opos = 0;
+            }
+        }};
+    }
+
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+
+        match btype {
+            0 => {
+                br.align_byte();
+                let len = br.read_aligned_u16()?;
+                let nlen = br.read_aligned_u16()?;
+                if len != !nlen {
+                    return Err("Invalid stored deflate block length");
+                }
+                for _ in 0..len {
+                    let b = if br.bit_cnt >= 8 {
+                        let v = (br.bit_buf & 0xFF) as u8;
+                        br.bit_buf >>= 8;
+                        br.bit_cnt -= 8;
+                        v
+                    } else {
+                        br.next_byte()?
+                    };
+                    push_byte!(b);
+                }
+            }
+            1 | 2 => {
+                let (lit_tree, dist_tree) = if btype == 1 {
+                    fixed_trees()?
+                } else {
+                    dynamic_trees(br)?
+                };
+                loop {
+                    let sym = lit_tree.decode(br)?;
+                    if sym < 256 {
+                        push_byte!(sym as u8);
+                    } else if sym == 256 {
+                        break;
+                    } else {
+                        let lidx = (sym - 257) as usize;
+                        if lidx >= LEN_BASE.len() {
+                            return Err("Invalid deflate length symbol");
+                        }
+                        let length = LEN_BASE[lidx] as usize + br.read_bits(LEN_EXTRA[lidx])? as usize;
+                        let dsym = dist_tree.decode(br)? as usize;
+                        if dsym >= DIST_BASE.len() {
+                            return Err("Invalid deflate distance symbol");
+                        }
+                        let dist = DIST_BASE[dsym] as usize + br.read_bits(DIST_EXTRA[dsym])? as usize;
+                        for _ in 0..length {
+                            let src_idx = wpos.wrapping_sub(dist) & WIN_MASK;
+                            let b = win[src_idx];
+                            push_byte!(b);
+                        }
+                    }
+                }
+            }
+            _ => return Err("Invalid deflate block type"),
+        }
+
+        if bfinal != 0 {
+            break;
+        }
+    }
+
+    if opos > 0 {
+        crc = crc32_update(crc, &out_chunk[..opos]);
+        sink.write_all(&out_chunk[..opos])?;
+    }
+    Ok(crc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_crc32_known() {
+        assert_eq!(crc32_update(0, b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn test_parse_and_extract_stored_and_deflate_zip() {
+        // Build a minimal valid ZIP in memory containing:
+        // 1. stored.txt ("hello world")
+        // 2. sub/deflated.txt (deflated via fixed Huffman block)
+        let data1 = b"hello world";
+        let crc1 = crc32_update(0, data1);
+
+        // Fixed Huffman deflate of "AAAAAAAAAA" (10 bytes):
+        // Let's use stored deflate block (BTYPE=00) inside deflate stream OR test fixed/dynamic with real zip in integration test.
+        // Actually, let's encode BTYPE=00 deflate stream for data2 = b"deflate block test!"
+        let data2 = b"deflate block test!";
+        let crc2 = crc32_update(0, data2);
+        let mut comp2 = Vec::new();
+        comp2.push(0x01); // BFINAL=1, BTYPE=00
+        let l = data2.len() as u16;
+        comp2.extend_from_slice(&l.to_le_bytes());
+        comp2.extend_from_slice(&(!l).to_le_bytes());
+        comp2.extend_from_slice(data2);
+
+        let mut zip = Vec::new();
+        let off1 = zip.len() as u32;
+        // LFH 1
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x0800u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // stored
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc1.to_le_bytes());
+        zip.extend_from_slice(&(data1.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data1.len() as u32).to_le_bytes());
+        let name1 = b"stored.txt";
+        zip.extend_from_slice(&(name1.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name1);
+        zip.extend_from_slice(data1);
+
+        let off2 = zip.len() as u32;
+        // LFH 2
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x0800u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes()); // deflate
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc2.to_le_bytes());
+        zip.extend_from_slice(&(comp2.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data2.len() as u32).to_le_bytes());
+        let name2 = b"sub/deflated.txt";
+        zip.extend_from_slice(&(name2.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name2);
+        zip.extend_from_slice(&comp2);
+
+        let cd_off = zip.len() as u32;
+        // CD 1
+        zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x0800u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc1.to_le_bytes());
+        zip.extend_from_slice(&(data1.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data1.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name1.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&off1.to_le_bytes());
+        zip.extend_from_slice(name1);
+
+        // CD 2
+        zip.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0x0800u16.to_le_bytes());
+        zip.extend_from_slice(&8u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&crc2.to_le_bytes());
+        zip.extend_from_slice(&(comp2.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data2.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name2.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&off2.to_le_bytes());
+        zip.extend_from_slice(name2);
+
+        let cd_size = zip.len() as u32 - cd_off;
+        // EOCD
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&2u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_off.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut src = SliceSource(&zip);
+        let entries = parse_central_directory(&mut src).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let root = list_virtual_dir(&entries, "");
+        assert_eq!(root.len(), 2);
+        assert!(root.iter().any(|x| x.is_dir && x.name == "sub"));
+        assert!(root.iter().any(|x| !x.is_dir && x.name == "stored.txt"));
+
+        let sub = list_virtual_dir(&entries, "sub");
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].name, "deflated.txt");
+
+        let mut out1 = Vec::new();
+        extract_entry(&mut src, &entries[0], &mut out1).unwrap();
+        assert_eq!(&out1, data1);
+
+        let mut out2 = Vec::new();
+        extract_entry(&mut src, &entries[1], &mut out2).unwrap();
+        assert_eq!(&out2, data2);
+    }
+
+    #[test]
+    fn test_inflate_fixed_huffman_with_lz77() {
+        // Deflate stream (BFINAL=1, BTYPE=01) encoding "Hello Hello Hello!"
+        // Verified fixed-Huffman payload for "Hello Hello Hello!":
+        // 'H' 'e' 'l' 'l' 'o' ' ' + match(len=6, dist=6) + match(len=6, dist=6) + '!' + EOB
+        // Let's verify using standard raw deflate bytes for "AAAAAAAAAA" (10 * 'A'):
+        // Fixed Huffman:
+        // BFINAL=1 (1), BTYPE=01 (10 -> bits LSB first: 0,1 => 0b011 = 3)
+        // 'A' (65) -> 8-bit fixed code: 65 + 48 = 113 = 0b01110001 (MSB first -> reversed LSB: 10001110)
+        // length 9 -> code 263 (7-bit: 263-256=7 = 0b0000111, extra=0), dist 1 -> code 0 (5-bit: 00000)
+        // EOB 256 -> 7-bit 0000000
+        // Bits (LSB first in byte):
+        // [1, 1, 0] (3 bits: bfinal=1, btype=01)
+        // [0,1,1,1,0,0,0,1] -> 'A' MSB->LSB: wait, MSB-first 01110001: bits fed MSB first: 0,1,1,1,0,0,0,1
+        // [0,0,0,0,1,1,1] -> 263 (7 bits)
+        // [0,0,0,0,0] -> dist 0 (5 bits)
+        // [0,0,0,0,0,0,0] -> EOB 256 (7 bits)
+        // Total = 3 + 8 + 7 + 5 + 7 = 30 bits = 4 bytes:
+        // Byte 0: 1 | (1<<1) | (0<<2) | (0<<3) | (1<<4) | (1<<5) | (1<<6) | (0<<7) = 0b01110011 = 0x73
+        // Byte 1: 0 | (0<<1) | (1<<2) | (0<<3) | (0<<4) | (0<<5) | (0<<6) | (1<<7) = 0b10000100 = 0x84
+        // Byte 2: 1 | (1<<1) | (0<<2) | (0<<3) | (0<<4) | (0<<5) | (0<<6) | (0<<7) = 0x03
+        // Byte 3: 0x00
+        let deflated = [0x73u8, 0x84, 0x03, 0x00];
+        let mut src = SliceSource(&deflated);
+        let mut br = BufferedZipReader::new(&mut src, 0, deflated.len() as u64);
+        let mut out = Vec::new();
+        let crc = inflate_stream(&mut br, &mut out).unwrap();
+        assert_eq!(&out, b"AAAAAAAAAA");
+        assert_eq!(crc, crc32_update(0, b"AAAAAAAAAA"));
+    }
+}
