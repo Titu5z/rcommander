@@ -3,7 +3,7 @@
 Ultra-compact, zero-dependency (`#![no_std]` + `alloc` + pure Win32 API) dual-pane Total Commander-style terminal file manager for Windows, written in Rust.
 
 **Author:** Titusz  
-**Version:** v0.2.0 (2026-12-16)
+**Version:** v0.3.0 (2026-12-16)
 
 ## Features
 
@@ -15,7 +15,7 @@ Ultra-compact, zero-dependency (`#![no_std]` + `alloc` + pure Win32 API) dual-pa
 - **File operations:** Copy (`F5`, `Shift+F5`), Move/Rename (`F6`), Rename & File Attributes `[R/H/S/A]` (`Shift+F6` / `Alt+Enter`), New Directory (`F7`), Delete (`F8`/`Del`), Drive Switcher (`F2`, `Alt+F1`/`Alt+F2`).
 - **Built-in ZIP browser & extractor:** Enter `.zip` archives like folders (`Enter`), view files/images directly (`F3`), copy selected files/folders out (`F5`), or extract the whole archive (`F9` / `Alt+F9`) via a custom pure-Rust RFC 1951 Deflate + ZIP64 reader.
 - **Top menu bar, Live Clock & TrueColor themes:** 5 built-in themes (**Classic**, **Nord**, **Vampire**, **Synthwave**, **Gruvbox**) switchable via **Settings** or `Ctrl+T`, plus live date & clock in the top bar.
-- **System Fetch (`Help -> System Fetch`):** `neofetch`-style Windows system overview with retro 4-pane block logo, OS build, CPU, RAM, uptime, and color swatches.
+- **System Fetch (`Help -> System Fetch`):** Live-updating `neofetch`-style Windows system analyzer with retro 4-pane block logo, OS build, CPU + live %, RAM used/free/total, GPU/iGPU + VRAM (DXGI), physical SSD/HDD inventory + free space per volume, and live network RX/TX bandwidth.
 - **Auto-detected English / Hungarian UI:** Automatically starts in Hungarian on Hungarian Windows (`GetUserDefaultUILanguage`), English otherwise, and can be switched anytime via **Settings -> Language** or `Ctrl+L`.
 - **Persistent state:** Saves and restores left/right paths, cursor position, hidden-files toggle, theme, and language in `rcommander.ini` on exit.
 

@@ -7,6 +7,7 @@ pub mod config;
 pub mod fs;
 pub mod img;
 pub mod lang;
+pub mod sysinfo;
 pub mod theme;
 pub mod tui;
 pub mod util;

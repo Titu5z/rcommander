@@ -439,6 +439,24 @@ unsafe extern "system" {
     pub fn GetSystemInfo(lpSystemInfo: *mut SYSTEM_INFO);
     pub fn GlobalMemoryStatusEx(lpBuffer: *mut MEMORYSTATUSEX) -> BOOL;
     pub fn GetComputerNameW(lpBuffer: *mut WCHAR, nSize: *mut DWORD) -> BOOL;
+    pub fn GetSystemTimes(
+        lpIdleTime: *mut FILETIME,
+        lpKernelTime: *mut FILETIME,
+        lpUserTime: *mut FILETIME,
+    ) -> BOOL;
+    pub fn DeviceIoControl(
+        hDevice: HANDLE,
+        dwIoControlCode: DWORD,
+        lpInBuffer: *const c_void,
+        nInBufferSize: DWORD,
+        lpOutBuffer: *mut c_void,
+        nOutBufferSize: DWORD,
+        lpBytesReturned: *mut DWORD,
+        lpOverlapped: *mut c_void,
+    ) -> BOOL;
+    pub fn LoadLibraryA(lpLibFileName: *const u8) -> HANDLE;
+    pub fn GetProcAddress(hModule: HANDLE, lpProcName: *const u8) -> *const c_void;
+    pub fn FreeLibrary(hLibModule: HANDLE) -> BOOL;
 
     pub fn CreateProcessW(
         lpApplicationName: *const WCHAR,

@@ -5,6 +5,7 @@ use crate::config::{self, AppConfig};
 use crate::fs::{self, DriveInfo, FileItem, SearchHit, SortField, WinFile};
 use crate::img::{self, ImageData};
 use crate::lang::{Lang, Strings};
+use crate::sysinfo::SystemSnapshot;
 use crate::theme::{Rgb, StyleId, ThemeId};
 use crate::tui::{Event, Screen};
 use crate::util;
@@ -293,7 +294,7 @@ enum Modal {
         sub_idx: usize,
     },
     About,
-    Fetch(FetchInfo),
+    Fetch(FetchModalState),
     Help,
     Drives {
         pane_idx: usize,
@@ -346,84 +347,9 @@ enum ConfirmKind {
     OverwriteMove { dst_root: String },
 }
 
-struct FetchInfo {
-    os: String,
-    host: String,
-    user: String,
-    uptime: String,
-    cpu: String,
-    mem: String,
-}
-
-impl FetchInfo {
-    fn collect() -> Self {
-        let mut osv = OSVERSIONINFOW::default();
-        osv.dwOSVersionInfoSize = core::mem::size_of::<OSVERSIONINFOW>() as DWORD;
-        unsafe {
-            RtlGetVersion(&mut osv);
-        }
-        let mut os = String::from(if osv.dwMajorVersion >= 10 && osv.dwBuildNumber >= 22000 {
-            "Windows 11"
-        } else if osv.dwMajorVersion >= 10 {
-            "Windows 10"
-        } else {
-            "Windows"
-        });
-        os.push_str(" (Build ");
-        os.push_str(&util::fmt_u64(osv.dwBuildNumber as u64));
-        os.push(')');
-
-        let host = computer_name();
-        let user = get_env("USERNAME").unwrap_or_else(|| String::from("user"));
-
-        let ticks = unsafe { GetTickCount64() } / 1000;
-        let days = ticks / 86400;
-        let hours = (ticks % 86400) / 3600;
-        let mins = (ticks % 3600) / 60;
-        let mut uptime = String::new();
-        if days > 0 {
-            uptime.push_str(&util::fmt_u64(days));
-            uptime.push_str("d ");
-        }
-        uptime.push_str(&util::fmt_u64(hours));
-        uptime.push_str("h ");
-        uptime.push_str(&util::fmt_u64(mins));
-        uptime.push('m');
-
-        let mut si = SYSTEM_INFO::default();
-        unsafe {
-            GetSystemInfo(&mut si);
-        }
-        let mut cpu = cpu_brand_string();
-        cpu.push_str(" (");
-        cpu.push_str(&util::fmt_u64(si.dwNumberOfProcessors as u64));
-        cpu.push_str("c)");
-
-        let mut ms = MEMORYSTATUSEX::default();
-        ms.dwLength = core::mem::size_of::<MEMORYSTATUSEX>() as DWORD;
-        let mem = if unsafe { GlobalMemoryStatusEx(&mut ms) } != 0 {
-            let total_mb = ms.ullTotalPhys / (1024 * 1024);
-            let used_mb = (ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys)) / (1024 * 1024);
-            let mut m = util::fmt_u64(used_mb);
-            m.push_str(" MB / ");
-            m.push_str(&util::fmt_u64(total_mb));
-            m.push_str(" MB (");
-            m.push_str(&util::fmt_u64(ms.dwMemoryLoad as u64));
-            m.push_str("%)");
-            m
-        } else {
-            String::from("N/A")
-        };
-
-        Self {
-            os,
-            host,
-            user,
-            uptime,
-            cpu,
-            mem,
-        }
-    }
+struct FetchModalState {
+    snap: SystemSnapshot,
+    scroll: usize,
 }
 
 struct SearchState {
@@ -1078,9 +1004,9 @@ impl App {
                 self.screen
                     .draw_text(mx + 3, my + 8, mw - 6, tr.about_hint, StyleId::DialogBg);
             }
-            Modal::Fetch(info) => {
-                let mw = 68i16.min(w - 2);
-                let mh = 16i16.min(h - 2);
+            Modal::Fetch(fs) => {
+                let mw = 78i16.min(w - 2);
+                let mh = 22i16.min(h - 2);
                 let mx = (w - mw) / 2;
                 let my = (h - mh) / 2;
                 self.screen.fill_rect(mx, my, mw, mh, ' ', StyleId::DialogBg);
@@ -1089,7 +1015,6 @@ impl App {
                 self.screen
                     .draw_text(mx + 2, my, mw - 4, tr.title_fetch, StyleId::DialogTitle);
 
-                // Classic 4-pane Windows logo in retro block art
                 let logo = [
                     " ██████  ██████ ",
                     " ██████  ██████ ",
@@ -1107,6 +1032,9 @@ impl App {
                 let (_, bg) = pal.colors(StyleId::DialogBg);
                 for (r, row) in logo.iter().enumerate() {
                     let ly = my + 3 + r as i16;
+                    if ly >= my + mh - 3 {
+                        break;
+                    }
                     for (c, ch) in row.chars().enumerate() {
                         let fg = match (r < 3, c < 8) {
                             (true, true) => fg4,
@@ -1118,41 +1046,7 @@ impl App {
                     }
                 }
 
-                let ix = mx + 21;
-                let iw = (mw - 23).max(10);
-                let mut uh = info.user.clone();
-                uh.push('@');
-                uh.push_str(&info.host);
-                self.screen.draw_text(ix, my + 2, iw, &uh, StyleId::DialogTitle);
-
-                let mut term_s = util::fmt_u64(w as u64);
-                term_s.push('x');
-                term_s.push_str(&util::fmt_u64(h as u64));
-
-                let mut rc_s = String::from("Rcommander v");
-                rc_s.push_str(env!("CARGO_PKG_VERSION"));
-                rc_s.push_str(" (Titusz) [");
-                rc_s.push_str(self.screen.theme.name());
-                rc_s.push('/');
-                rc_s.push_str(self.lang.code());
-                rc_s.push(']');
-
-                let specs = [
-                    ("OS:       ", info.os.as_str()),
-                    ("Uptime:   ", info.uptime.as_str()),
-                    ("CPU:      ", info.cpu.as_str()),
-                    ("Memory:   ", info.mem.as_str()),
-                    ("Terminal: ", term_s.as_str()),
-                    ("Shell:    ", rc_s.as_str()),
-                ];
-                for (i, &(k, v)) in specs.iter().enumerate() {
-                    let mut line = String::from(k);
-                    line.push_str(v);
-                    self.screen
-                        .draw_text(ix, my + 4 + i as i16, iw, &line, StyleId::DialogBg);
-                }
-
-                // Color swatch bar
+                // Palette swatches below logo
                 let swatches = [
                     Rgb(46, 52, 64),
                     Rgb(191, 97, 106),
@@ -1163,11 +1057,35 @@ impl App {
                     Rgb(136, 192, 208),
                     Rgb(236, 239, 244),
                 ];
-                for (si, &sc) in swatches.iter().enumerate() {
-                    for dx in 0..3 {
-                        self.screen
-                            .set_rgb_cell(ix + (si as i16) * 3 + dx, my + 11, '█', sc, bg);
+                if mh >= 14 {
+                    for (si, &sc) in swatches.iter().enumerate() {
+                        for dx in 0..2 {
+                            self.screen
+                                .set_rgb_cell(mx + 2 + (si as i16) * 2 + dx, my + 11, '█', sc, bg);
+                        }
                     }
+                }
+
+                let ix = mx + 20;
+                let iw = (mw - 22).max(12);
+                let rows = build_fetch_lines(&fs.snap, tr, w, h);
+                let vis = (mh - 4).max(1) as usize;
+                let max_scroll = rows.len().saturating_sub(vis);
+                let scroll = fs.scroll.min(max_scroll);
+
+                for r in 0..vis {
+                    let idx = scroll + r;
+                    if idx >= rows.len() {
+                        break;
+                    }
+                    let (ref line, is_hdr) = rows[idx];
+                    let st = if is_hdr {
+                        StyleId::DialogTitle
+                    } else {
+                        StyleId::DialogBg
+                    };
+                    self.screen
+                        .draw_text(ix, my + 2 + r as i16, iw, line, st);
                 }
 
                 self.screen
@@ -1655,7 +1573,11 @@ impl App {
 
     fn handle_event(&mut self, ev: Event) {
         match ev {
-            Event::Tick => {}
+            Event::Tick => {
+                if let Modal::Fetch(ref mut fs) = self.modal {
+                    fs.snap.refresh_live();
+                }
+            }
             Event::Resize(w, _h) => {
                 if let Modal::Viewer(ref mut v) = self.modal {
                     v.rebuild_lines(w as usize);
@@ -1673,8 +1595,21 @@ impl App {
         let h = self.screen.height;
         let spans = menu_header_spans(self.tr());
 
-        if matches!(self.modal, Modal::About | Modal::Fetch(_)) {
+        if matches!(self.modal, Modal::About) {
             if (me.dwButtonState & (FROM_LEFT_1ST_BUTTON_PRESSED | RIGHTMOST_BUTTON_PRESSED)) != 0 {
+                self.modal = Modal::None;
+            }
+            return;
+        }
+        if let Modal::Fetch(ref mut fs) = self.modal {
+            if (me.dwEventFlags & MOUSE_WHEELED) != 0 {
+                let delta = (me.dwButtonState >> 16) as i16;
+                if delta > 0 {
+                    fs.scroll = fs.scroll.saturating_sub(2);
+                } else {
+                    fs.scroll += 2;
+                }
+            } else if (me.dwButtonState & (FROM_LEFT_1ST_BUTTON_PRESSED | RIGHTMOST_BUTTON_PRESSED)) != 0 {
                 self.modal = Modal::None;
             }
             return;
@@ -1797,9 +1732,14 @@ impl App {
                 self.modal = Modal::None;
                 return;
             }
-            Modal::Fetch(_) => {
-                if vk == VK_ESCAPE || vk == VK_RETURN || vk == VK_SPACE {
-                    self.modal = Modal::None;
+            Modal::Fetch(fs) => {
+                match vk {
+                    VK_ESCAPE | VK_RETURN | VK_SPACE => self.modal = Modal::None,
+                    VK_UP => fs.scroll = fs.scroll.saturating_sub(1),
+                    VK_DOWN => fs.scroll += 1,
+                    VK_PRIOR => fs.scroll = fs.scroll.saturating_sub(5),
+                    VK_NEXT => fs.scroll += 5,
+                    _ => {}
                 }
                 return;
             }
@@ -2163,7 +2103,12 @@ impl App {
             MenuAction::DriveLeft => self.open_drive_menu(0),
             MenuAction::DriveRight => self.open_drive_menu(1),
             MenuAction::ShowHelp => self.modal = Modal::Help,
-            MenuAction::ShowFetch => self.modal = Modal::Fetch(FetchInfo::collect()),
+            MenuAction::ShowFetch => {
+                self.modal = Modal::Fetch(FetchModalState {
+                    snap: SystemSnapshot::collect_initial(),
+                    scroll: 0,
+                });
+            }
             MenuAction::ShowAbout => self.modal = Modal::About,
         }
     }
@@ -3660,6 +3605,166 @@ impl App {
             },
         }
     }
+}
+
+fn build_fetch_lines(snap: &SystemSnapshot, tr: &Strings, w: i16, h: i16) -> Vec<(String, bool)> {
+    let mut rows = Vec::new();
+
+    let mut hdr = snap.user.clone();
+    hdr.push('@');
+    hdr.push_str(&snap.host);
+    hdr.push_str("  [Rcommander v");
+    hdr.push_str(env!("CARGO_PKG_VERSION"));
+    hdr.push(']');
+    rows.push((hdr, true));
+
+    let mut os_line = String::from(tr.fetch_lbl_os);
+    os_line.push(' ');
+    os_line.push_str(&snap.os);
+    rows.push((os_line, false));
+
+    let mut up_line = String::from(tr.fetch_lbl_up);
+    up_line.push(' ');
+    up_line.push_str(&snap.uptime);
+    up_line.push_str("  |  ");
+    up_line.push_str(&util::fmt_u64(w as u64));
+    up_line.push('x');
+    up_line.push_str(&util::fmt_u64(h as u64));
+    rows.push((up_line, false));
+
+    let mut cpu_line = String::from(tr.fetch_lbl_cpu);
+    cpu_line.push(' ');
+    cpu_line.push_str(&snap.cpu_name);
+    cpu_line.push_str(" (");
+    cpu_line.push_str(&util::fmt_u64(snap.cpu_cores as u64));
+    cpu_line.push(' ');
+    cpu_line.push_str(tr.fetch_cores);
+    cpu_line.push(')');
+    if let Some(pct) = snap.cpu_pct {
+        cpu_line.push_str(" [");
+        cpu_line.push_str(&util::fmt_u64(pct as u64));
+        cpu_line.push_str("%]");
+    }
+    rows.push((cpu_line, false));
+
+    let mut ram_line = String::from(tr.fetch_lbl_ram);
+    ram_line.push(' ');
+    ram_line.push_str(&util::format_size_human(snap.ram_used));
+    ram_line.push(' ');
+    ram_line.push_str(tr.fetch_used);
+    ram_line.push_str(" / ");
+    ram_line.push_str(&util::format_size_human(snap.ram_free));
+    ram_line.push(' ');
+    ram_line.push_str(tr.fetch_free);
+    ram_line.push_str(" (");
+    ram_line.push_str(&util::format_size_human(snap.ram_total));
+    ram_line.push_str(", ");
+    ram_line.push_str(&util::fmt_u64(snap.ram_pct as u64));
+    ram_line.push_str("%)");
+    rows.push((ram_line, false));
+
+    if snap.gpus.is_empty() {
+        let mut g = String::from(tr.fetch_lbl_gpu);
+        g.push_str(" N/A");
+        rows.push((g, false));
+    } else {
+        for (i, gpu) in snap.gpus.iter().enumerate() {
+            let mut line = String::from(if i == 0 { tr.fetch_lbl_gpu } else { "           " });
+            if i == 0 {
+                line.push(' ');
+            }
+            line.push_str(&gpu.name);
+            line.push_str(" (");
+            if gpu.vram_mb >= 512 {
+                line.push_str(&util::format_size_human(gpu.vram_mb * 1024 * 1024));
+            } else {
+                line.push_str(tr.fetch_igpu);
+                if gpu.vram_mb > 0 {
+                    line.push(' ');
+                    line.push_str(&util::fmt_u64(gpu.vram_mb));
+                    line.push_str(" MB");
+                }
+            }
+            line.push(')');
+            rows.push((line, false));
+        }
+    }
+
+    // Physical disks summary (SSD vs HDD)
+    let mut disk_hdr = String::from(tr.fetch_lbl_disk);
+    disk_hdr.push(' ');
+    disk_hdr.push_str(&util::fmt_u64(snap.ssd_count as u64));
+    disk_hdr.push_str(" SSD, ");
+    disk_hdr.push_str(&util::fmt_u64(snap.hdd_count as u64));
+    disk_hdr.push_str(" HDD (");
+    disk_hdr.push_str(&util::fmt_u64(snap.phys_disks.len() as u64));
+    disk_hdr.push(' ');
+    disk_hdr.push_str(tr.fetch_disks);
+    disk_hdr.push(')');
+    rows.push((disk_hdr, false));
+
+    for pd in &snap.phys_disks {
+        let mut line = String::from("  #");
+        line.push_str(&util::fmt_u64(pd.index as u64));
+        line.push_str(" [");
+        line.push_str(pd.kind);
+        line.push('/');
+        line.push_str(pd.bus);
+        line.push_str("] ");
+        line.push_str(&pd.model);
+        if pd.size_bytes > 0 {
+            line.push_str(" - ");
+            line.push_str(&util::format_size_human(pd.size_bytes));
+        }
+        rows.push((line, false));
+    }
+
+    for (i, vol) in snap.volumes.iter().enumerate() {
+        let mut line = String::from(if i == 0 { tr.fetch_lbl_vol } else { "           " });
+        if i == 0 {
+            line.push(' ');
+        }
+        line.push_str(&vol.root);
+        if !vol.label.is_empty() {
+            line.push_str(" [");
+            line.push_str(&vol.label);
+            line.push(']');
+        }
+        line.push(' ');
+        line.push_str(&util::format_size_human(vol.free_bytes));
+        line.push(' ');
+        line.push_str(tr.fetch_free);
+        line.push_str(" / ");
+        line.push_str(&util::format_size_human(vol.total_bytes));
+        line.push(' ');
+        line.push_str(tr.fetch_total);
+        rows.push((line, false));
+    }
+
+    if snap.nets.is_empty() {
+        let mut nl = String::from(tr.fetch_lbl_net);
+        nl.push(' ');
+        nl.push_str(tr.fetch_no_net);
+        rows.push((nl, false));
+    } else {
+        for (i, net) in snap.nets.iter().enumerate() {
+            let mut line = String::from(if i == 0 { tr.fetch_lbl_net } else { "           " });
+            if i == 0 {
+                line.push(' ');
+            }
+            line.push_str(&net.alias);
+            line.push_str(" (");
+            line.push_str(&util::fmt_u64(net.link_mbps));
+            line.push_str(" Mbps)  ↓ ");
+            line.push_str(&util::format_size_human(net.rx_bps));
+            line.push_str("/s  ↑ ");
+            line.push_str(&util::format_size_human(net.tx_bps));
+            line.push_str("/s");
+            rows.push((line, false));
+        }
+    }
+
+    rows
 }
 
 fn set_rhsa(full: &str, readonly: bool, hidden: bool, system: bool, archive: bool) {
