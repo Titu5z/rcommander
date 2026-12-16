@@ -197,6 +197,7 @@ enum MenuAction {
     Move,
     MkDir,
     Delete,
+    PackZip,
     ExtractZip,
     Quit,
     SelectPattern,
@@ -219,7 +220,7 @@ enum MenuAction {
     ShowAbout,
 }
 
-const ACTIONS_FILES: [MenuAction; 11] = [
+const ACTIONS_FILES: [MenuAction; 12] = [
     MenuAction::SearchFiles,
     MenuAction::RenameAttr,
     MenuAction::View,
@@ -229,6 +230,7 @@ const ACTIONS_FILES: [MenuAction; 11] = [
     MenuAction::Move,
     MenuAction::MkDir,
     MenuAction::Delete,
+    MenuAction::PackZip,
     MenuAction::ExtractZip,
     MenuAction::Quit,
 ];
@@ -336,6 +338,7 @@ enum InputKind {
     Move,
     MkDir,
     NewFile,
+    PackZip,
     ExtractZip,
     SelectPattern(bool),
 }
@@ -1808,6 +1811,10 @@ impl App {
             self.open_drive_menu(1);
             return;
         }
+        if alt && vk == VK_F5 {
+            self.action_pack_zip();
+            return;
+        }
         if alt && vk == VK_F7 {
             self.action_search();
             return;
@@ -2086,6 +2093,7 @@ impl App {
             MenuAction::Move => self.action_move(false),
             MenuAction::MkDir => self.action_mkdir(),
             MenuAction::Delete => self.action_delete(),
+            MenuAction::PackZip => self.action_pack_zip(),
             MenuAction::ExtractZip => self.action_extract_zip(),
             MenuAction::Quit => self.running = false,
             MenuAction::SelectPattern => self.open_pattern_modal(true),
@@ -2210,7 +2218,13 @@ impl App {
             }
             VK_F7 => self.action_mkdir(),
             VK_F8 => self.action_delete(),
-            VK_F9 => self.action_extract_zip(),
+            VK_F9 => {
+                if shift {
+                    self.action_pack_zip();
+                } else {
+                    self.action_extract_zip();
+                }
+            }
             VK_F10 => self.running = false,
             _ => {}
         }
@@ -3130,6 +3144,44 @@ impl App {
         };
     }
 
+    fn action_pack_zip(&mut self) {
+        let tr = self.tr();
+        let src_pane = &self.panes[self.active];
+        if src_pane.zip.is_some() {
+            self.status = String::from(tr.status_zip_ro);
+            return;
+        }
+        let dst_pane = &self.panes[self.active ^ 1];
+        if dst_pane.zip.is_some() {
+            self.status = String::from(tr.status_target_zip_ro);
+            return;
+        }
+        let indices = src_pane.action_indices();
+        if indices.is_empty() {
+            return;
+        }
+        let mut zip_name = if indices.len() == 1 {
+            let n = &src_pane.items[indices[0]].name;
+            let stem = match n.rfind('.') {
+                Some(p) if p > 0 && !src_pane.items[indices[0]].is_dir => &n[..p],
+                _ => n.as_str(),
+            };
+            String::from(stem)
+        } else {
+            String::from("archive")
+        };
+        zip_name.push_str(".zip");
+        let dst_default = util::join_path(&dst_pane.path, &zip_name);
+        let cur = dst_default.chars().count();
+        self.modal = Modal::Input {
+            kind: InputKind::PackZip,
+            title: String::from(tr.title_pack),
+            prompt: String::from(tr.prompt_pack),
+            value: dst_default,
+            cursor: cur,
+        };
+    }
+
     fn action_extract_zip(&mut self) {
         let tr = self.tr();
         let src_pane = &self.panes[self.active];
@@ -3281,6 +3333,34 @@ impl App {
                         self.panes[self.active].refresh(Some(&leaf));
                         self.panes[self.active ^ 1].refresh(None);
                         self.status = String::from(tr.status_dir_created);
+                    }
+                    Err(e) => self.status = String::from(e),
+                }
+            }
+            InputKind::PackZip => {
+                let mut dst_zip = if trimmed.contains('\\') || trimmed.contains(':') {
+                    String::from(trimmed)
+                } else {
+                    util::join_path(&self.panes[self.active ^ 1].path, trimmed)
+                };
+                if !util::is_zip_ext(&dst_zip) {
+                    dst_zip.push_str(".zip");
+                }
+                let src = &self.panes[self.active];
+                let indices = src.action_indices();
+                let items: Vec<(&str, bool)> = indices
+                    .iter()
+                    .map(|&i| (src.items[i].name.as_str(), src.items[i].is_dir))
+                    .collect();
+                match fs::pack_to_zip(&src.path, &items, &dst_zip) {
+                    Ok(n) => {
+                        self.panes[self.active].clear_selection();
+                        self.panes[0].refresh(None);
+                        self.panes[1].refresh(None);
+                        let mut s = String::from(tr.status_packed);
+                        s.push_str(&util::fmt_u64(n));
+                        s.push_str(tr.status_files_suffix);
+                        self.status = s;
                     }
                     Err(e) => self.status = String::from(e),
                 }

@@ -784,6 +784,320 @@ fn inflate_stream<S: ZipSource, W: ZipSink>(
     Ok(crc)
 }
 
+struct BitWriter {
+    out: Vec<u8>,
+    bit_buf: u64,
+    bit_cnt: u8,
+}
+
+impl BitWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            out: Vec::with_capacity(cap),
+            bit_buf: 0,
+            bit_cnt: 0,
+        }
+    }
+
+    #[inline]
+    fn write_bits(&mut self, val: u32, n: u8) {
+        self.bit_buf |= (val as u64) << self.bit_cnt;
+        self.bit_cnt += n;
+        while self.bit_cnt >= 8 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+            self.bit_buf >>= 8;
+            self.bit_cnt -= 8;
+        }
+    }
+
+    #[inline]
+    fn write_huff_msb(&mut self, code: u16, n: u8) {
+        let mut rev = 0u32;
+        let mut c = code as u32;
+        for _ in 0..n {
+            rev = (rev << 1) | (c & 1);
+            c >>= 1;
+        }
+        self.write_bits(rev, n);
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.bit_cnt > 0 {
+            self.out.push((self.bit_buf & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+#[inline]
+fn emit_fixed_lit(bw: &mut BitWriter, lit: u8) {
+    if lit <= 143 {
+        bw.write_huff_msb(0x30 + lit as u16, 8);
+    } else {
+        bw.write_huff_msb(0x190 + (lit as u16 - 144), 9);
+    }
+}
+
+fn emit_fixed_match(bw: &mut BitWriter, len: usize, dist: usize) {
+    let mut lidx = LEN_BASE.len() - 1;
+    for i in 0..LEN_BASE.len() {
+        let base = LEN_BASE[i] as usize;
+        let max_len = base + ((1usize << LEN_EXTRA[i]) - 1);
+        if len >= base && len <= max_len {
+            lidx = i;
+            break;
+        }
+    }
+    let sym = 257 + lidx as u16;
+    if sym <= 279 {
+        bw.write_huff_msb(sym - 256, 7);
+    } else {
+        bw.write_huff_msb(0xC0 + (sym - 280), 8);
+    }
+    if LEN_EXTRA[lidx] > 0 {
+        bw.write_bits((len - LEN_BASE[lidx] as usize) as u32, LEN_EXTRA[lidx]);
+    }
+
+    let mut didx = 0usize;
+    for i in 0..DIST_BASE.len() {
+        let base = DIST_BASE[i] as usize;
+        let max_d = base + ((1usize << DIST_EXTRA[i]) - 1);
+        if dist >= base && dist <= max_d {
+            didx = i;
+            break;
+        }
+    }
+    bw.write_huff_msb(didx as u16, 5);
+    if DIST_EXTRA[didx] > 0 {
+        bw.write_bits((dist - DIST_BASE[didx] as usize) as u32, DIST_EXTRA[didx]);
+    }
+}
+
+/// Pure-Rust RFC 1951 Deflate compressor (LZ77 hash-chain + Fixed Huffman).
+pub fn deflate_compress(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new(data.len() / 2 + 16);
+    bw.write_bits(1, 1); // BFINAL = 1
+    bw.write_bits(1, 2); // BTYPE = 01 (Fixed Huffman)
+
+    if data.len() >= 3 {
+        const HASH_SIZE: usize = 4096;
+        const WIN_MASK: usize = 32767;
+        let mut head = vec![u32::MAX; HASH_SIZE];
+        let mut prev = vec![u32::MAX; 32768];
+        let mut pos = 0usize;
+
+        while pos < data.len() {
+            let mut best_len = 0usize;
+            let mut best_dist = 0usize;
+
+            if pos + 3 <= data.len() {
+                let h = (((data[pos] as usize) << 10)
+                    ^ ((data[pos + 1] as usize) << 5)
+                    ^ (data[pos + 2] as usize))
+                    & (HASH_SIZE - 1);
+                let mut cand = head[h];
+                prev[pos & WIN_MASK] = cand;
+                head[h] = pos as u32;
+
+                let mut steps = 0usize;
+                let max_match = (data.len() - pos).min(258);
+                while cand != u32::MAX && steps < 24 {
+                    let cpos = cand as usize;
+                    let dist = pos - cpos;
+                    if dist == 0 || dist > 32768 {
+                        break;
+                    }
+                    if data[cpos] == data[pos]
+                        && data[cpos + 1] == data[pos + 1]
+                        && data[cpos + 2] == data[pos + 2]
+                    {
+                        let mut mlen = 3usize;
+                        while mlen < max_match && data[cpos + mlen] == data[pos + mlen] {
+                            mlen += 1;
+                        }
+                        if mlen > best_len {
+                            best_len = mlen;
+                            best_dist = dist;
+                            if mlen == 258 {
+                                break;
+                            }
+                        }
+                    }
+                    cand = prev[cpos & WIN_MASK];
+                    steps += 1;
+                }
+            }
+
+            if best_len >= 3 {
+                emit_fixed_match(&mut bw, best_len, best_dist);
+                let end = (pos + best_len).min(data.len().saturating_sub(2));
+                for p in (pos + 1)..end {
+                    let h = (((data[p] as usize) << 10)
+                        ^ ((data[p + 1] as usize) << 5)
+                        ^ (data[p + 2] as usize))
+                        & (HASH_SIZE - 1);
+                    prev[p & WIN_MASK] = head[h];
+                    head[h] = p as u32;
+                }
+                pos += best_len;
+            } else {
+                emit_fixed_lit(&mut bw, data[pos]);
+                pos += 1;
+            }
+        }
+    } else {
+        for &b in data {
+            emit_fixed_lit(&mut bw, b);
+        }
+    }
+
+    bw.write_huff_msb(0, 7); // End of block (256)
+    bw.finish()
+}
+
+pub fn dos_from_parts(year: u16, month: u8, day: u8, hour: u8, min: u8) -> (u16, u16) {
+    let y = year.clamp(1980, 2107) - 1980;
+    let m = (month as u16).clamp(1, 12);
+    let d = (day as u16).clamp(1, 31);
+    let h = (hour as u16).min(23);
+    let mi = (min as u16).min(59);
+    let date = (y << 9) | (m << 5) | d;
+    let time = (h << 11) | (mi << 5);
+    (time, date)
+}
+
+struct WrittenZipEntry {
+    name: String,
+    is_dir: bool,
+    method: u16,
+    mod_time: u16,
+    mod_date: u16,
+    crc32: u32,
+    comp_size: u32,
+    uncomp_size: u32,
+    local_offset: u32,
+}
+
+pub struct ZipWriter<W: ZipSink> {
+    sink: W,
+    offset: u64,
+    entries: Vec<WrittenZipEntry>,
+}
+
+impl<W: ZipSink> ZipWriter<W> {
+    pub fn new(sink: W) -> Self {
+        Self {
+            sink,
+            offset: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn add_entry(
+        &mut self,
+        raw_name: &str,
+        is_dir: bool,
+        data: &[u8],
+        mod_time: u16,
+        mod_date: u16,
+    ) -> Result<(), &'static str> {
+        let mut name = normalize_zip_path(raw_name);
+        if is_dir && !name.ends_with('/') {
+            name.push('/');
+        }
+        if name.is_empty() {
+            return Ok(());
+        }
+
+        let (method, payload_owned, crc) = if is_dir || data.is_empty() {
+            (0u16, Vec::new(), crc32_update(0, data))
+        } else {
+            let crc = crc32_update(0, data);
+            let comp = deflate_compress(data);
+            if comp.len() < data.len() {
+                (8u16, comp, crc)
+            } else {
+                (0u16, Vec::new(), crc)
+            }
+        };
+        let payload: &[u8] = if method == 8 { &payload_owned } else { data };
+        let comp_size = payload.len() as u32;
+        let uncomp_size = data.len() as u32;
+        let name_bytes = name.as_bytes();
+        let local_offset = self.offset as u32;
+
+        let mut lfh = [0u8; 30];
+        lfh[0..4].copy_from_slice(&0x0403_4b50u32.to_le_bytes());
+        lfh[4..6].copy_from_slice(&20u16.to_le_bytes());
+        lfh[6..8].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8
+        lfh[8..10].copy_from_slice(&method.to_le_bytes());
+        lfh[10..12].copy_from_slice(&mod_time.to_le_bytes());
+        lfh[12..14].copy_from_slice(&mod_date.to_le_bytes());
+        lfh[14..18].copy_from_slice(&crc.to_le_bytes());
+        lfh[18..22].copy_from_slice(&comp_size.to_le_bytes());
+        lfh[22..26].copy_from_slice(&uncomp_size.to_le_bytes());
+        lfh[26..28].copy_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+
+        self.sink.write_all(&lfh)?;
+        self.sink.write_all(name_bytes)?;
+        if !payload.is_empty() {
+            self.sink.write_all(payload)?;
+        }
+        self.offset += 30 + (name_bytes.len() as u64) + (payload.len() as u64);
+
+        self.entries.push(WrittenZipEntry {
+            name,
+            is_dir,
+            method,
+            mod_time,
+            mod_date,
+            crc32: crc,
+            comp_size,
+            uncomp_size,
+            local_offset,
+        });
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<W, &'static str> {
+        let cd_offset = self.offset as u32;
+        let mut cd_size = 0u32;
+
+        for e in &self.entries {
+            let nb = e.name.as_bytes();
+            let mut cd = [0u8; 46];
+            cd[0..4].copy_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd[4..6].copy_from_slice(&20u16.to_le_bytes());
+            cd[6..8].copy_from_slice(&20u16.to_le_bytes());
+            cd[8..10].copy_from_slice(&0x0800u16.to_le_bytes()); // UTF-8
+            cd[10..12].copy_from_slice(&e.method.to_le_bytes());
+            cd[12..14].copy_from_slice(&e.mod_time.to_le_bytes());
+            cd[14..16].copy_from_slice(&e.mod_date.to_le_bytes());
+            cd[16..20].copy_from_slice(&e.crc32.to_le_bytes());
+            cd[20..24].copy_from_slice(&e.comp_size.to_le_bytes());
+            cd[24..28].copy_from_slice(&e.uncomp_size.to_le_bytes());
+            cd[28..30].copy_from_slice(&(nb.len() as u16).to_le_bytes());
+            let ext_attr: u32 = if e.is_dir { 0x10 } else { 0x20 };
+            cd[38..42].copy_from_slice(&ext_attr.to_le_bytes());
+            cd[42..46].copy_from_slice(&e.local_offset.to_le_bytes());
+
+            self.sink.write_all(&cd)?;
+            self.sink.write_all(nb)?;
+            cd_size += 46 + nb.len() as u32;
+        }
+
+        let cnt = self.entries.len() as u16;
+        let mut eocd = [0u8; 22];
+        eocd[0..4].copy_from_slice(&0x0605_4b50u32.to_le_bytes());
+        eocd[8..10].copy_from_slice(&cnt.to_le_bytes());
+        eocd[10..12].copy_from_slice(&cnt.to_le_bytes());
+        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        self.sink.write_all(&eocd)?;
+        Ok(self.sink)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -951,5 +1265,31 @@ mod tests {
         let crc = inflate_stream(&mut br, &mut out).unwrap();
         assert_eq!(&out, b"AAAAAAAAAA");
         assert_eq!(crc, crc32_update(0, b"AAAAAAAAAA"));
+    }
+
+    #[test]
+    fn test_zip_writer_deflate_and_roundtrip() {
+        let rep = "Rcommander pure-Rust ZIP compressor & Deflate LZ77 test!\r\n".repeat(40);
+        let mut zw = ZipWriter::new(Vec::new());
+        let (t, d) = dos_from_parts(2026, 12, 16, 12, 0);
+        zw.add_entry("docs", true, &[], t, d).unwrap();
+        zw.add_entry("docs/readme.txt", false, rep.as_bytes(), t, d).unwrap();
+        zw.add_entry("tiny.bin", false, b"abc", t, d).unwrap();
+        let zip_bytes = zw.finish().unwrap();
+
+        let mut src = SliceSource(&zip_bytes);
+        let entries = parse_central_directory(&mut src).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].method, 8); // compressed with Deflate
+        assert!(entries[1].comp_size < entries[1].uncomp_size);
+        assert_eq!(entries[2].method, 0); // tiny data stored
+
+        let mut out_rep = Vec::new();
+        extract_entry(&mut src, &entries[1], &mut out_rep).unwrap();
+        assert_eq!(out_rep, rep.as_bytes());
+
+        let mut out_tiny = Vec::new();
+        extract_entry(&mut src, &entries[2], &mut out_tiny).unwrap();
+        assert_eq!(&out_tiny, b"abc");
     }
 }

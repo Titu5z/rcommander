@@ -682,6 +682,103 @@ pub fn extract_from_zip(
     Ok(count)
 }
 
+pub fn pack_to_zip(
+    src_dir: &str,
+    items: &[(&str, bool)], // (item_name, is_dir)
+    dst_zip: &str,
+) -> Result<u64, &'static str> {
+    if let Some((parent, _)) = util::parent_path(dst_zip) {
+        ensure_dir_all(&parent)?;
+    }
+    let out_file = WinFile::create_write(dst_zip, true)?;
+    let mut zw = zip::ZipWriter::new(out_file);
+    let mut count = 0u64;
+
+    for &(name, is_dir) in items {
+        let full = util::join_path(src_dir, name);
+        if is_dir {
+            pack_dir_walk(&full, name, &mut zw, &mut count)?;
+        } else {
+            pack_single_file(&full, name, &mut zw)?;
+            count += 1;
+        }
+    }
+    zw.finish()?;
+    Ok(count)
+}
+
+fn pack_single_file(
+    disk_path: &str,
+    zip_rel: &str,
+    zw: &mut zip::ZipWriter<WinFile>,
+) -> Result<(), &'static str> {
+    let mut f = WinFile::open_read(disk_path)?;
+    let sz = f.len();
+    if sz > 128 * 1024 * 1024 {
+        return Err("File too large (>128 MB) to compress in memory");
+    }
+    let mut data = vec![0u8; sz as usize];
+    let n = f.read_at_exact(0, &mut data)?;
+    data.truncate(n);
+    let st = local_time_now();
+    let (mt, md) = zip::dos_from_parts(st.wYear, st.wMonth as u8, st.wDay as u8, st.wHour as u8, st.wMinute as u8);
+    zw.add_entry(zip_rel, false, &data, mt, md)
+}
+
+fn pack_dir_walk(
+    disk_dir: &str,
+    zip_prefix: &str,
+    zw: &mut zip::ZipWriter<WinFile>,
+    count: &mut u64,
+) -> Result<(), &'static str> {
+    let st = local_time_now();
+    let (mt, md) = zip::dos_from_parts(st.wYear, st.wMonth as u8, st.wDay as u8, st.wHour as u8, st.wMinute as u8);
+    zw.add_entry(zip_prefix, true, &[], mt, md)?;
+
+    let mut pat = util::normalize_dir(disk_dir);
+    if !pat.ends_with('\\') {
+        pat.push('\\');
+    }
+    pat.push('*');
+    let wpat = to_wide(&pat);
+    let mut data = WIN32_FIND_DATAW::default();
+    let h = unsafe { FindFirstFileW(wpat.as_ptr(), &mut data) };
+    if h == INVALID_HANDLE_VALUE {
+        return Ok(());
+    }
+    let mut res = Ok(());
+    loop {
+        let name = from_wide_slice(&data.cFileName);
+        if name != "." && name != ".." {
+            let child_disk = util::join_path(disk_dir, &name);
+            let mut child_zip = String::from(zip_prefix);
+            child_zip.push('/');
+            child_zip.push_str(&name);
+            let is_dir = (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+            let is_reparse = (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            if is_dir && !is_reparse {
+                if let Err(e) = pack_dir_walk(&child_disk, &child_zip, zw, count) {
+                    res = Err(e);
+                    break;
+                }
+            } else if !is_dir {
+                if let Err(e) = pack_single_file(&child_disk, &child_zip, zw) {
+                    res = Err(e);
+                    break;
+                }
+                *count += 1;
+            }
+        }
+        if unsafe { FindNextFileW(h, &mut data) } == 0 {
+            break;
+        }
+    }
+    unsafe {
+        FindClose(h);
+    }
+    res
+}
+
 pub fn extract_zip_entry_to_vec(
     zip_file_path: &str,
     entry: &ZipEntry,
@@ -1023,6 +1120,40 @@ mod tests {
 
         let hits_content = search_files(&src_str, "*.txt", "Rcommander", 50);
         assert_eq!(hits_content.len(), 2);
+
+        // Test internal pack_to_zip + verify with Windows PowerShell Expand-Archive
+        let packed_zip = base.join("our_packed.zip");
+        let packed_str = packed_zip.to_string_lossy().into_owned();
+        let packed_cnt = pack_to_zip(
+            &src_str,
+            &[("hello.txt", false), ("nested", true)],
+            &packed_str,
+        )
+        .unwrap();
+        assert_eq!(packed_cnt, 2);
+
+        let win_expanded = base.join("win_expanded");
+        let exp_st = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!(
+                    "Expand-Archive -Path '{}' -DestinationPath '{}' -Force",
+                    packed_str,
+                    win_expanded.to_string_lossy()
+                ),
+            ])
+            .status()
+            .unwrap();
+        assert!(exp_st.success());
+        assert_eq!(
+            std::fs::read(win_expanded.join("hello.txt")).unwrap(),
+            b"Hello Rcommander"
+        );
+        assert_eq!(
+            std::fs::read(win_expanded.join("nested").join("big.txt")).unwrap(),
+            big_text.as_bytes()
+        );
 
         // Cleanup via our own recursive deleter
         delete_disk_recursive(&base.to_string_lossy()).unwrap();
