@@ -8,6 +8,7 @@ use crate::lang::{Lang, Strings};
 use crate::sysinfo::SystemSnapshot;
 use crate::theme::{Rgb, StyleId, ThemeId};
 use crate::tui::{Event, Screen};
+use crate::updater::{self, ReleaseInfo};
 use crate::util;
 use crate::win::*;
 use crate::zip::{self, ZipEntry};
@@ -217,6 +218,7 @@ enum MenuAction {
     DriveRight,
     ShowHelp,
     ShowFetch,
+    CheckUpdates,
     ShowAbout,
 }
 
@@ -259,9 +261,10 @@ const ACTIONS_SETTINGS: [MenuAction; 8] = [
     MenuAction::DriveLeft,
     MenuAction::DriveRight,
 ];
-const ACTIONS_HELP: [MenuAction; 3] = [
+const ACTIONS_HELP: [MenuAction; 4] = [
     MenuAction::ShowHelp,
     MenuAction::ShowFetch,
+    MenuAction::CheckUpdates,
     MenuAction::ShowAbout,
 ];
 
@@ -297,6 +300,7 @@ enum Modal {
     },
     About,
     Fetch(FetchModalState),
+    Update(UpdateModalState),
     Help,
     Drives {
         pane_idx: usize,
@@ -353,6 +357,16 @@ enum ConfirmKind {
 struct FetchModalState {
     snap: SystemSnapshot,
     scroll: usize,
+}
+
+enum UpdateStatus {
+    Checking,
+    Ready(ReleaseInfo),
+    Error(&'static str),
+}
+
+struct UpdateModalState {
+    state: UpdateStatus,
 }
 
 struct SearchState {
@@ -542,11 +556,15 @@ pub struct App {
     modal: Modal,
     running: bool,
     state_dirty: bool,
+    latest_release: Option<ReleaseInfo>,
+    last_check_tick: u64,
 }
 
 impl App {
     pub fn new(start_dir: String) -> Result<Self, &'static str> {
         install_ctrl_handler();
+        updater::cleanup_old_exe();
+        updater::start_background_check();
         let cfg = config::load_config(&start_dir);
         let screen = Screen::init(cfg.theme)?;
         set_title("Rcommander");
@@ -563,6 +581,8 @@ impl App {
             modal: Modal::About,
             running: true,
             state_dirty: false,
+            latest_release: None,
+            last_check_tick: unsafe { GetTickCount64() },
         })
     }
 
@@ -589,6 +609,7 @@ impl App {
                         self.save_state();
                         self.state_dirty = false;
                     }
+                    self.handle_event(Event::Tick);
                     let now_sec = local_time_now().wSecond;
                     if now_sec != last_sec {
                         need_draw = true;
@@ -695,10 +716,24 @@ impl App {
                 .draw_text(spans[i].0, 0, spans[i].1, tr.menu_labels[i], st);
         }
 
-        // Right-aligned live date/clock + theme/lang badge
+        // Right-aligned update notice + live date/clock + theme/lang badge
         let st = local_time_now();
-        let mut right_str = String::with_capacity(34);
-        if w >= 86 {
+        let mut right_str = String::with_capacity(48);
+        let upd_badge_len = if let Some(ref rel) = self.latest_release {
+            if rel.is_newer {
+                let mut b = String::from("[↑");
+                b.push_str(&rel.tag);
+                b.push_str("] ");
+                let len = b.chars().count() as i16;
+                right_str.push_str(&b);
+                len
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if w >= 90 {
             right_str.push_str(&util::fmt_date_hm(
                 st.wYear,
                 st.wMonth as u8,
@@ -715,7 +750,7 @@ impl App {
             push_2d(&mut right_str, st.wMinute as u8);
             right_str.push(' ');
         }
-        let clock_len = right_str.chars().count() as i16;
+        let clock_end = right_str.chars().count() as i16;
         right_str.push('[');
         right_str.push_str(self.screen.theme.name());
         right_str.push('|');
@@ -725,22 +760,18 @@ impl App {
         let menu_end = spans[4].0 + spans[4].1;
         if w > menu_end + total_w + 1 {
             let rx = w - total_w;
-            if clock_len > 0 {
-                self.screen.draw_text(
-                    rx,
-                    0,
-                    clock_len,
-                    &right_str[..clock_len as usize],
-                    StyleId::MenuBar,
-                );
+            let chars: Vec<char> = right_str.chars().collect();
+            for (ci, &ch) in chars.iter().enumerate() {
+                let cx = rx + ci as i16;
+                let st_id = if (ci as i16) < upd_badge_len {
+                    StyleId::MenuItemActive
+                } else if (ci as i16) >= clock_end {
+                    StyleId::MenuHotkey
+                } else {
+                    StyleId::MenuBar
+                };
+                self.screen.set_cell(cx, 0, ch, st_id);
             }
-            self.screen.draw_text(
-                rx + clock_len,
-                0,
-                total_w - clock_len,
-                &right_str[clock_len as usize..],
-                StyleId::MenuHotkey,
-            );
         }
     }
 
@@ -1109,6 +1140,69 @@ impl App {
 
                 self.screen
                     .draw_text(mx + 2, my + mh - 2, mw - 4, tr.fetch_hint, StyleId::DialogBg);
+            }
+            Modal::Update(us) => {
+                let mw = 60i16.min(w - 2);
+                let mh = 10i16.min(h - 2);
+                let mx = (w - mw) / 2;
+                let my = (h - mh) / 2;
+                self.screen.fill_rect(mx, my, mw, mh, ' ', StyleId::DialogBg);
+                self.screen.draw_box(mx, my, mw, mh, true, StyleId::DialogBg);
+                self.screen.draw_shadow(mx, my, mw, mh);
+                self.screen
+                    .draw_text(mx + 2, my, mw - 4, tr.title_update, StyleId::DialogTitle);
+
+                let mut cur_line = String::from(tr.upd_current);
+                cur_line.push_str(env!("CARGO_PKG_VERSION"));
+                self.screen
+                    .draw_text(mx + 2, my + 2, mw - 4, &cur_line, StyleId::DialogBg);
+
+                match &us.state {
+                    UpdateStatus::Checking => {
+                        self.screen.draw_text(
+                            mx + 2,
+                            my + 4,
+                            mw - 4,
+                            tr.upd_checking,
+                            StyleId::DialogBg,
+                        );
+                    }
+                    UpdateStatus::Ready(rel) => {
+                        let mut lat = String::from(tr.upd_latest);
+                        lat.push_str(&rel.tag);
+                        self.screen
+                            .draw_text(mx + 2, my + 3, mw - 4, &lat, StyleId::DialogBg);
+                        let msg = if rel.is_newer {
+                            tr.upd_available
+                        } else {
+                            tr.upd_uptodate
+                        };
+                        let mst = if rel.is_newer {
+                            StyleId::DialogTitle
+                        } else {
+                            StyleId::DialogBg
+                        };
+                        self.screen.draw_text(mx + 2, my + 5, mw - 4, msg, mst);
+                        let hint = if rel.is_newer {
+                            tr.upd_hint_avail
+                        } else {
+                            tr.upd_hint_none
+                        };
+                        self.screen
+                            .draw_text(mx + 2, my + 7, mw - 4, hint, StyleId::DialogBg);
+                    }
+                    UpdateStatus::Error(err) => {
+                        self.screen
+                            .draw_text(mx + 2, my + 4, mw - 4, err, StyleId::DialogErr);
+                        self.screen.draw_text(
+                            mx + 2,
+                            my + 7,
+                            mw - 4,
+                            tr.upd_hint_none,
+                            StyleId::DialogBg,
+                        );
+                    }
+                }
             }
             Modal::Help => {
                 let mw = 68i16.min(w - 2);
@@ -1593,6 +1687,32 @@ impl App {
     fn handle_event(&mut self, ev: Event) {
         match ev {
             Event::Tick => {
+                if let Some(res) = updater::poll_background_check() {
+                    match res {
+                        Ok(rel) => {
+                            let is_new = rel.is_newer;
+                            let tag = rel.tag.clone();
+                            self.latest_release = Some(rel.clone());
+                            if let Modal::Update(ref mut us) = self.modal {
+                                us.state = UpdateStatus::Ready(rel);
+                            } else if is_new {
+                                let mut s = String::from(self.tr().upd_status_avail);
+                                s.push_str(&tag);
+                                self.status = s;
+                            }
+                        }
+                        Err(e) => {
+                            if let Modal::Update(ref mut us) = self.modal {
+                                us.state = UpdateStatus::Error(e);
+                            }
+                        }
+                    }
+                }
+                let now = unsafe { GetTickCount64() };
+                if now.saturating_sub(self.last_check_tick) >= 1_800_000 {
+                    self.last_check_tick = now;
+                    updater::start_background_check();
+                }
                 if let Modal::Fetch(ref mut fs) = self.modal {
                     fs.snap.refresh_live();
                 }
@@ -1760,6 +1880,10 @@ impl App {
                     VK_NEXT => fs.scroll += 5,
                     _ => {}
                 }
+                return;
+            }
+            Modal::Update(_) => {
+                self.handle_update_key(vk, ch);
                 return;
             }
             Modal::Help => {
@@ -2133,6 +2257,7 @@ impl App {
                     scroll: 0,
                 });
             }
+            MenuAction::CheckUpdates => self.action_check_updates(false),
             MenuAction::ShowAbout => self.modal = Modal::About,
         }
     }
@@ -3142,6 +3267,86 @@ impl App {
             message: msg,
             danger: true,
         };
+    }
+
+    fn action_check_updates(&mut self, force: bool) {
+        if !force {
+            if let Some(ref rel) = self.latest_release {
+                self.modal = Modal::Update(UpdateModalState {
+                    state: UpdateStatus::Ready(rel.clone()),
+                });
+                return;
+            }
+        }
+        self.modal = Modal::Update(UpdateModalState {
+            state: UpdateStatus::Checking,
+        });
+        self.draw();
+        match updater::check_latest_release() {
+            Ok(rel) => {
+                self.latest_release = Some(rel.clone());
+                self.last_check_tick = unsafe { GetTickCount64() };
+                self.modal = Modal::Update(UpdateModalState {
+                    state: UpdateStatus::Ready(rel),
+                });
+            }
+            Err(e) => {
+                self.modal = Modal::Update(UpdateModalState {
+                    state: UpdateStatus::Error(e),
+                });
+            }
+        }
+    }
+
+    fn handle_update_key(&mut self, vk: WORD, ch: char) {
+        let up = ch.to_ascii_uppercase();
+        if vk == VK_ESCAPE {
+            self.modal = Modal::None;
+            return;
+        }
+        if up == 'R' {
+            self.action_check_updates(true);
+            return;
+        }
+        let dl_url = match &self.modal {
+            Modal::Update(us) => match &us.state {
+                UpdateStatus::Ready(rel) if rel.is_newer => {
+                    if vk == VK_RETURN || up == 'U' || up == 'F' {
+                        Some(rel.download_url.clone())
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    if vk == VK_RETURN {
+                        self.modal = Modal::None;
+                    }
+                    None
+                }
+            },
+            _ => None,
+        };
+        if let Some(url) = dl_url {
+            self.status = String::from(self.tr().upd_downloading);
+            self.draw();
+            match updater::download_and_replace_self(&url) {
+                Ok(exe_path) => {
+                    self.save_state();
+                    self.screen.leave_raw_mode();
+                    if launch_detached(&exe_path).is_ok() {
+                        unsafe { ExitProcess(0) };
+                    }
+                    self.screen.enter_raw_mode();
+                    self.modal = Modal::None;
+                    self.status = String::from("Updated! Please restart Rcommander.");
+                }
+                Err(e) => {
+                    self.modal = Modal::Update(UpdateModalState {
+                        state: UpdateStatus::Error(e),
+                    });
+                }
+            }
+        }
     }
 
     fn action_pack_zip(&mut self) {

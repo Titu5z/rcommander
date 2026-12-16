@@ -6,10 +6,10 @@
 
 **Brutálisan kicsi, külső függőségek nélküli kétpaneles Total Commander-szerű terminálos fájlkezelő Windowsra — `#![no_std]` Rust nyelven.**
 
-[![Verzió](https://img.shields.io/badge/verzió-v0.5.0-00d8ff?style=flat-square)](https://github.com/Titu5z/rcommander/releases/tag/v0.5.0)
+[![Verzió](https://img.shields.io/badge/verzió-v0.6.0-00d8ff?style=flat-square)](https://github.com/Titu5z/rcommander/releases/tag/v0.6.0)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0a1a38?style=flat-square)](https://github.com/Titu5z/rcommander/releases)
 
-**Készítette:** Titusz &nbsp;|&nbsp; **Dátum:** 2026-12-16 &nbsp;|&nbsp; **[`rcommander.exe` letöltése](https://github.com/Titu5z/rcommander/releases/tag/v0.5.0)**
+**Készítette:** Titusz &nbsp;|&nbsp; **Dátum:** 2026-12-16 &nbsp;|&nbsp; **[`rcommander.exe` letöltése](https://github.com/Titu5z/rcommander/releases/tag/v0.6.0)**
 
 [English (`README.md`)](README.md) &nbsp;•&nbsp; **🇭🇺 Magyar**
 
@@ -38,6 +38,7 @@ Az **Rcommander** egyetlen, külső DLL-ektől és Rust crate-ektől mentes `.ex
 - **Beépített szövegszerkesztő (`F4`, új fájl: `Shift+F4`):** Sorszámozott UTF-8 szerkesztő mentési megerősítéssel; az `.md`, `.txt`, `.nfo`, konfigurációs és forrásfájlok `Enter`-re is közvetlenül ebben nyílnak meg.
 - **TrueColor képnézegető (`F3` / `Enter`):** Saját **PNG, JPG (baseline), GIF, BMP, ICO, TGA, PPM/PGM** dekóder, félblokkos (`▀`) 24-bites TrueColor megjelenítéssel, nagyítással és görgetéssel.
 - **Élő System Fetch (`Súgó → Rendszerinfo`):** Részletes hardverelemző élő CPU %-kal, használt/szabad RAM-mal, GPU/iGPU + VRAM adattal, SSD/HDD leltárral, kötetenkénti szabad hellyel és élő hálózati `↓/↑` sávszélességgel.
+- **Automatikus frissítés (`Súgó → Frissítés ellenőrzése`):** Háttérben futó időszakos GitHub verzióellenőrzés WinHTTP-n keresztül, és egygombos (`Enter`/`F`/`U`) önfrissítés újraindítással.
 - **Témák, élő óra és automatikus nyelv:** 5 TrueColor téma (**Classic**, **Nord**, **Vampire**, **Synthwave**, **Gruvbox**), élő óra a menüsorban, magyar Windowson automatikus magyar indulás (`Ctrl+L` váltás), és megbízható pozíciómentés a `rcommander.ini`-be.
 
 ## Fordítás és tesztelés

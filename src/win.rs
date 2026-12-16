@@ -461,6 +461,14 @@ unsafe extern "system" {
     pub fn LoadLibraryA(lpLibFileName: *const u8) -> HANDLE;
     pub fn GetProcAddress(hModule: HANDLE, lpProcName: *const u8) -> *const c_void;
     pub fn FreeLibrary(hLibModule: HANDLE) -> BOOL;
+    pub fn CreateThread(
+        lpThreadAttributes: *mut c_void,
+        dwStackSize: usize,
+        lpStartAddress: unsafe extern "system" fn(*mut c_void) -> DWORD,
+        lpParameter: *mut c_void,
+        dwCreationFlags: DWORD,
+        lpThreadId: *mut DWORD,
+    ) -> HANDLE;
 
     pub fn CreateProcessW(
         lpApplicationName: *const WCHAR,
@@ -616,6 +624,63 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: DWORD) -> BOOL {
         return 1;
     }
     0
+}
+
+pub fn current_exe_path() -> Option<String> {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetModuleFileNameW(ptr::null_mut(), buf.as_mut_ptr(), buf.len() as DWORD) };
+    if len > 0 {
+        Some(from_wide_slice(&buf[..len as usize]))
+    } else {
+        None
+    }
+}
+
+pub fn launch_detached(exe_path: &str) -> Result<(), &'static str> {
+    let mut cmd = to_wide(exe_path);
+    let si = STARTUPINFOW {
+        cb: core::mem::size_of::<STARTUPINFOW>() as DWORD,
+        lpReserved: ptr::null_mut(),
+        lpDesktop: ptr::null_mut(),
+        lpTitle: ptr::null_mut(),
+        dwX: 0,
+        dwY: 0,
+        dwXSize: 0,
+        dwYSize: 0,
+        dwXCountChars: 0,
+        dwYCountChars: 0,
+        dwFillAttribute: 0,
+        dwFlags: 0,
+        wShowWindow: 0,
+        cbReserved2: 0,
+        lpReserved2: ptr::null_mut(),
+        hStdInput: ptr::null_mut(),
+        hStdOutput: ptr::null_mut(),
+        hStdError: ptr::null_mut(),
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let ok = unsafe {
+        CreateProcessW(
+            ptr::null(),
+            cmd.as_mut_ptr(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            0,
+            0,
+            ptr::null_mut(),
+            ptr::null(),
+            &si,
+            &mut pi,
+        )
+    };
+    if ok == 0 {
+        return Err("Failed to restart executable");
+    }
+    unsafe {
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+    Ok(())
 }
 
 pub fn install_ctrl_handler() {

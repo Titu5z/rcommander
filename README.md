@@ -6,11 +6,11 @@
 
 **Ultra-compact, zero-dependency dual-pane terminal file manager for Windows — built in `#![no_std]` Rust.**
 
-[![Version](https://img.shields.io/badge/version-v0.5.0-00d8ff?style=flat-square)](https://github.com/Titu5z/rcommander/releases/tag/v0.5.0)
+[![Version](https://img.shields.io/badge/version-v0.6.0-00d8ff?style=flat-square)](https://github.com/Titu5z/rcommander/releases/tag/v0.6.0)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0a1a38?style=flat-square)](https://github.com/Titu5z/rcommander/releases)
 [![Rust](https://img.shields.io/badge/Rust-no__std%20%2B%20alloc-ffd23f?style=flat-square)](#architecture--optimization)
 
-**Author:** Titusz &nbsp;|&nbsp; **Release Date:** 2026-12-16 &nbsp;|&nbsp; **[Download `rcommander.exe`](https://github.com/Titu5z/rcommander/releases/tag/v0.5.0)**
+**Author:** Titusz &nbsp;|&nbsp; **Release Date:** 2026-12-16 &nbsp;|&nbsp; **[Download `rcommander.exe`](https://github.com/Titu5z/rcommander/releases/tag/v0.6.0)**
 
 [English](#english) &nbsp;•&nbsp; [Magyar (lentebb)](#magyar) &nbsp;•&nbsp; [Teljes magyar leírás (`README.hu.md`)](README.hu.md)
 
@@ -45,6 +45,7 @@
 | **Built-in Editor (`F4`)** | UTF-8 line-numbered text editor with `Ctrl+S`/`F2` save, `F7`/`Ctrl+F` search, and unsaved-changes prompt. Opens `.md`, `.txt`, `.nfo`, config, and source files directly on `Enter` / double-click. |
 | **Built-in Image Viewer (`F3`)** | Pure-Rust decoders for **PNG, JPG (baseline), GIF, BMP, ICO, TGA, PPM/PGM**, rendered in crisp 24-bit TrueColor half-blocks (`▀`) with fit-to-screen (`Space`), zoom (`+`/`-`), pan (arrows), and hex view (`H`). |
 | **System Fetch** | `neofetch`-style live analyzer under **Help → System Fetch**: 4-pane Windows logo, OS build, CPU model/cores + live `%`, RAM used/free/total, GPU/iGPU + VRAM, physical SSD/HDD inventory + free space per volume, and live network `↓/↑` bandwidth. |
+| **Auto-Updater** | Periodically checks GitHub Releases in the background via WinHTTP (`Help → Check for Updates`) and supports one-key self-update & restart (`Enter`/`U`). |
 | **Themes, Clock & i18n** | Top menu bar (`Alt+M` / `F12`) with live date/clock and 5 TrueColor themes (**Classic**, **Nord**, **Vampire**, **Synthwave**, **Gruvbox**). Auto-detects Hungarian vs English Windows on first launch (`Ctrl+L` to toggle). |
 | **State Persistence** | Automatically saves left/right folders, cursor item, active pane, hidden toggle, theme, and language to `rcommander.ini` on navigation, idle ticks, `F10` quit, and window close (`[X]`). |
 
@@ -103,6 +104,7 @@ Az **Rcommander** egyetlen futtatható `.exe` fájlba (`rcommander.exe`) fordít
 | **Beépített szövegszerkesztő (`F4`)** | Sorszámozott UTF-8 szerkesztő (`Ctrl+S`/`F2` mentés, `F7`/`Ctrl+F` keresés, mentetlen módosítás figyelmeztetés). Az `.md`, `.txt`, `.nfo`, konfigurációs és forrásfájlok `Enter`-re vagy dupla kattintásra közvetlenül ebben nyílnak meg. |
 | **TrueColor képnézegető (`F3`)** | Saját dekóder **PNG, JPG (baseline), GIF, BMP, ICO, TGA, PPM/PGM** képekhez, félblokkos (`▀`) 24-bites TrueColor megjelenítéssel, nagyítással (`+`/`-`), mozgatással (nyilak), igazítással (`Space`) és hex nézettel (`H`). |
 | **Élő System Fetch** | A **Súgó → Rendszerinfo (Élő Fetch)** ablakban `neofetch` stílusú hardverelemző: 4-paneles Windows logó, OS build, CPU típus/magszám + élő terhelés `%`, használt/szabad/teljes RAM, GPU/iGPU + VRAM, fizikai SSD/HDD leltár + kötetenkénti szabad hely és élő hálózati `↓/↑` sávszélesség. |
+| **Automatikus frissítő** | Időnként a háttérben ellenőrzi a GitHub kiadásokat WinHTTP-n keresztül (**Súgó → Frissítés ellenőrzése**), és egy gombnyomással (`Enter`/`F`/`U`) letölti, kicseréli és újraindítja önmagát. |
 | **Témák, óra és lokalizáció** | Felső menüsor (`Alt+M` / `F12`) élő dátummal és órával, 5 TrueColor témával (**Classic**, **Nord**, **Vampire**, **Synthwave**, **Gruvbox**). Magyar Windowson automatikusan magyarul indul, máshol angolul (`Ctrl+L` váltja). |
 | **Állapotmentés** | A két panel útvonala, az aktuális fájlpozíció, a téma és a nyelv azonnal mentődik a `rcommander.ini`-be mappaváltáskor, üresjáratban, `F10` kilépéskor és ablakbezáráskor (`[X]`) is. |
 
