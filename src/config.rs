@@ -58,16 +58,19 @@ fn config_file_paths() -> (String, Option<String>) {
 }
 
 pub fn load_config(default_dir: &str) -> AppConfig {
-    let mut cfg = AppConfig::default_with_dir(default_dir);
     let (primary, fallback) = config_file_paths();
-
     let raw = match read_small_text(&primary) {
         Some(s) => s,
         None => match fallback.as_deref().and_then(read_small_text) {
             Some(s) => s,
-            None => return cfg,
+            None => return AppConfig::default_with_dir(default_dir),
         },
     };
+    parse_config_str(default_dir, &raw)
+}
+
+pub fn parse_config_str(default_dir: &str, raw: &str) -> AppConfig {
+    let mut cfg = AppConfig::default_with_dir(default_dir);
 
     for line in raw.lines() {
         let line = line.trim();
@@ -109,7 +112,7 @@ pub fn load_config(default_dir: &str) -> AppConfig {
     cfg
 }
 
-pub fn save_config(cfg: &AppConfig) {
+pub fn serialize_config(cfg: &AppConfig) -> String {
     let mut out = String::with_capacity(256);
     out.push_str("theme=");
     out.push_str(cfg.theme.name());
@@ -128,16 +131,21 @@ pub fn save_config(cfg: &AppConfig) {
     out.push_str("\r\nshow_hidden=");
     out.push(if cfg.show_hidden { '1' } else { '0' });
     out.push_str("\r\n");
+    out
+}
+
+pub fn save_config(cfg: &AppConfig) {
+    let out = serialize_config(cfg);
 
     let (primary, fallback) = config_file_paths();
     if let Ok(mut f) = WinFile::create_write(&primary, true) {
-        if f.write_all(out.as_bytes()).is_ok() {
-            return;
-        }
+        let _ = f.write_all(out.as_bytes());
     }
     if let Some(fb) = fallback {
-        if let Ok(mut f) = WinFile::create_write(&fb, true) {
-            let _ = f.write_all(out.as_bytes());
+        if !util::eq_ignore_ascii_case(&fb, &primary) {
+            if let Ok(mut f) = WinFile::create_write(&fb, true) {
+                let _ = f.write_all(out.as_bytes());
+            }
         }
     }
 }
@@ -160,5 +168,42 @@ mod tests {
         for t in ThemeId::ALL {
             assert_eq!(ThemeId::from_name(t.name()), Some(t));
         }
+    }
+
+    #[test]
+    fn test_config_disk_roundtrip() {
+        let dir = std::env::temp_dir().join("rcommander_cfg_test");
+        let left_d = dir.join("bal_mappa");
+        let right_d = dir.join("jobb_mappa");
+        std::fs::create_dir_all(&left_d).unwrap();
+        std::fs::create_dir_all(&right_d).unwrap();
+
+        let cfg = AppConfig {
+            theme: ThemeId::Vampire,
+            lang: Lang::Hu,
+            left_path: left_d.to_string_lossy().into_owned(),
+            left_cursor: String::from("test.md"),
+            right_path: right_d.to_string_lossy().into_owned(),
+            right_cursor: String::from("kep.png"),
+            active: 1,
+            show_hidden: false,
+        };
+        let ini_path = dir.join("test_rcommander.ini");
+        let ini_str = ini_path.to_string_lossy().into_owned();
+        let text = serialize_config(&cfg);
+        fs::write_disk_file(&ini_str, text.as_bytes()).unwrap();
+        let loaded_raw = read_small_text(&ini_str).unwrap();
+        let loaded = parse_config_str("C:\\", &loaded_raw);
+
+        assert_eq!(loaded.theme, ThemeId::Vampire);
+        assert_eq!(loaded.lang, Lang::Hu);
+        assert_eq!(loaded.left_path, cfg.left_path);
+        assert_eq!(loaded.left_cursor, "test.md");
+        assert_eq!(loaded.right_path, cfg.right_path);
+        assert_eq!(loaded.right_cursor, "kep.png");
+        assert_eq!(loaded.active, 1);
+        assert!(!loaded.show_hidden);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

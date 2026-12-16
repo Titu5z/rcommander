@@ -364,6 +364,10 @@ unsafe extern "system" {
         lpcNumberOfEvents: *mut DWORD,
     ) -> BOOL;
     pub fn FlushConsoleInputBuffer(hConsoleInput: HANDLE) -> BOOL;
+    pub fn SetConsoleCtrlHandler(
+        HandlerRoutine: Option<unsafe extern "system" fn(DWORD) -> BOOL>,
+        Add: BOOL,
+    ) -> BOOL;
 
     pub fn GetCurrentDirectoryW(nBufferLength: DWORD, lpBuffer: *mut WCHAR) -> DWORD;
     pub fn SetCurrentDirectoryW(lpPathName: *const WCHAR) -> BOOL;
@@ -597,6 +601,26 @@ pub fn set_title(title: &str) {
     let w = to_wide(title);
     unsafe {
         SetConsoleTitleW(w.as_ptr());
+    }
+}
+
+pub static EXIT_REQUESTED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: DWORD) -> BOOL {
+    // 0=CTRL_C, 1=CTRL_BREAK, 2=CTRL_CLOSE, 5=CTRL_LOGOFF, 6=CTRL_SHUTDOWN
+    if ctrl_type == 2 || ctrl_type == 5 || ctrl_type == 6 {
+        EXIT_REQUESTED.store(true, core::sync::atomic::Ordering::SeqCst);
+        // Give main loop a brief moment to flush state and restore console
+        unsafe { Sleep(150) };
+        return 1;
+    }
+    0
+}
+
+pub fn install_ctrl_handler() {
+    unsafe {
+        SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
     }
 }
 

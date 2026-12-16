@@ -3,7 +3,7 @@
 Ultra-compact, zero-dependency (`#![no_std]` + `alloc` + pure Win32 API) dual-pane Total Commander-style terminal file manager for Windows, written in Rust.
 
 **Author:** Titusz  
-**Version:** v0.4.0 (2026-12-16)
+**Version:** v0.4.1 (2026-12-16)
 
 ## Features
 

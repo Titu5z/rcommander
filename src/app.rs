@@ -538,10 +538,12 @@ pub struct App {
     pub quick_search: String,
     modal: Modal,
     running: bool,
+    state_dirty: bool,
 }
 
 impl App {
     pub fn new(start_dir: String) -> Result<Self, &'static str> {
+        install_ctrl_handler();
         let cfg = config::load_config(&start_dir);
         let screen = Screen::init(cfg.theme)?;
         set_title("Rcommander");
@@ -557,6 +559,7 @@ impl App {
             quick_search: String::new(),
             modal: Modal::About,
             running: true,
+            state_dirty: false,
         })
     }
 
@@ -568,7 +571,7 @@ impl App {
     pub fn run(&mut self) {
         let mut need_draw = true;
         let mut last_sec = 255u16;
-        while self.running {
+        while self.running && !EXIT_REQUESTED.load(core::sync::atomic::Ordering::SeqCst) {
             if need_draw {
                 self.draw();
                 last_sec = local_time_now().wSecond;
@@ -576,6 +579,13 @@ impl App {
             }
             match self.screen.read_event() {
                 Some(Event::Tick) => {
+                    if EXIT_REQUESTED.load(core::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    if self.state_dirty {
+                        self.save_state();
+                        self.state_dirty = false;
+                    }
                     let now_sec = local_time_now().wSecond;
                     if now_sec != last_sec {
                         need_draw = true;
@@ -583,6 +593,7 @@ impl App {
                 }
                 Some(ev) => {
                     self.handle_event(ev);
+                    self.state_dirty = true;
                     need_draw = true;
                 }
                 None => break,
@@ -2123,6 +2134,7 @@ impl App {
         let mut s = String::from(self.tr().status_theme);
         s.push_str(tid.name());
         self.status = s;
+        self.save_state();
     }
 
     fn cycle_theme(&mut self) {
@@ -2139,6 +2151,7 @@ impl App {
         let mut s = String::from(self.tr().status_lang);
         s.push_str(self.lang.display_name());
         self.status = s;
+        self.save_state();
     }
 
     fn toggle_hidden(&mut self) {
@@ -2262,6 +2275,7 @@ impl App {
         if let Some((parent, leaf)) = util::parent_path(&pane.path) {
             pane.path = parent;
             pane.refresh(Some(&leaf));
+            self.save_state();
         }
     }
 
@@ -2290,6 +2304,7 @@ impl App {
             pane.path = util::join_path(&pane.path, &item.name);
             pane.cursor = 0;
             pane.refresh(None);
+            self.save_state();
             return;
         }
         let full = util::join_path(&pane.path, &item.name);
@@ -2429,6 +2444,7 @@ impl App {
                 pane.zip = None;
                 pane.path = dir;
                 pane.refresh(Some(&name));
+                self.save_state();
             }
         }
     }
@@ -3192,6 +3208,7 @@ impl App {
             self.panes[pane_idx].cursor = 0;
             self.panes[pane_idx].refresh(None);
             self.modal = Modal::None;
+            self.save_state();
         }
     }
 
@@ -3611,6 +3628,12 @@ impl App {
                 _ => {}
             },
         }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.save_state();
     }
 }
 
