@@ -456,7 +456,7 @@ pub const STRINGS_HU: Strings = Strings {
     fetch_total: "össz.",
     fetch_cores: "mag",
     fetch_igpu: "iGPU / Megosztott",
-    fetch_disks: "Meghajtók",
+    fetch_disks: "meghajtó",
     fetch_no_net: "Nincs aktív hálózati kapcsolat",
     fetch_lbl_os: "OS:        ",
     fetch_lbl_up: "Üzemidő:   ",

@@ -1005,8 +1005,17 @@ impl App {
                     .draw_text(mx + 3, my + 8, mw - 6, tr.about_hint, StyleId::DialogBg);
             }
             Modal::Fetch(fs) => {
-                let mw = 78i16.min(w - 2);
-                let mh = 22i16.min(h - 2);
+                let raw_rows = build_fetch_lines(&fs.snap, tr, w, h);
+                let max_line_len = raw_rows
+                    .iter()
+                    .map(|(s, _)| s.chars().count())
+                    .max()
+                    .unwrap_or(50) as i16;
+                let mw = (max_line_len + 24).clamp(68, 120).min(w - 2);
+                let ix = 20i16;
+                let iw = (mw - 22).max(16) as usize;
+                let rows = wrap_fetch_lines(&raw_rows, iw);
+                let mh = ((rows.len() as i16) + 4).clamp(15, 32).min(h - 2);
                 let mx = (w - mw) / 2;
                 let my = (h - mh) / 2;
                 self.screen.fill_rect(mx, my, mw, mh, ' ', StyleId::DialogBg);
@@ -1046,7 +1055,6 @@ impl App {
                     }
                 }
 
-                // Palette swatches below logo
                 let swatches = [
                     Rgb(46, 52, 64),
                     Rgb(191, 97, 106),
@@ -1066,9 +1074,6 @@ impl App {
                     }
                 }
 
-                let ix = mx + 20;
-                let iw = (mw - 22).max(12);
-                let rows = build_fetch_lines(&fs.snap, tr, w, h);
                 let vis = (mh - 4).max(1) as usize;
                 let max_scroll = rows.len().saturating_sub(vis);
                 let scroll = fs.scroll.min(max_scroll);
@@ -1085,7 +1090,7 @@ impl App {
                         StyleId::DialogBg
                     };
                     self.screen
-                        .draw_text(ix, my + 2 + r as i16, iw, line, st);
+                        .draw_text(mx + ix, my + 2 + r as i16, iw as i16, line, st);
                 }
 
                 self.screen
@@ -3765,6 +3770,33 @@ fn build_fetch_lines(snap: &SystemSnapshot, tr: &Strings, w: i16, h: i16) -> Vec
     }
 
     rows
+}
+
+fn wrap_fetch_lines(raw: &[(String, bool)], max_w: usize) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let w = max_w.max(12);
+    for (line, is_hdr) in raw {
+        let chars: Vec<char> = line.chars().collect();
+        if chars.len() <= w {
+            out.push((line.clone(), *is_hdr));
+        } else {
+            let mut pos = 0usize;
+            while pos < chars.len() {
+                let take = if pos == 0 { w } else { w.saturating_sub(12).max(8) };
+                let end = (pos + take).min(chars.len());
+                let mut seg = String::new();
+                if pos > 0 {
+                    seg.push_str("            ");
+                }
+                for &c in &chars[pos..end] {
+                    seg.push(c);
+                }
+                out.push((seg, *is_hdr));
+                pos = end;
+            }
+        }
+    }
+    out
 }
 
 fn set_rhsa(full: &str, readonly: bool, hidden: bool, system: bool, archive: bool) {

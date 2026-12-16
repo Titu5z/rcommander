@@ -474,6 +474,7 @@ fn query_networks() -> Vec<NetAdapterInfo> {
             for i in 0..num_entries {
                 let r = rows_base.add(i * ROW_SIZE);
                 let if_type = read_u32(r.add(1128));
+                let if_flags = *r.add(1152);
                 let oper_status = read_u32(r.add(1156));
                 let media_conn = read_u32(r.add(1164));
                 let tx_speed = read_u64(r.add(1192));
@@ -481,9 +482,11 @@ fn query_networks() -> Vec<NetAdapterInfo> {
                 let in_octets = read_u64(r.add(1208));
                 let out_octets = read_u64(r.add(1280));
 
-                // Skip loopback (24) & disconnected adapters; keep active physical/Wi-Fi/Ethernet/VPN
+                // Skip filter sub-layers (bit 1 = FilterInterface), loopback (24), tunnels (131) & disconnected
+                let is_filter = (if_flags & 0x02) != 0;
                 let speed = tx_speed.max(rx_speed);
-                if if_type != 24
+                if !is_filter
+                    && if_type != 24
                     && if_type != 131
                     && oper_status == 1
                     && media_conn == 1
